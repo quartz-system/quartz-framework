@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../quartz"
+HOME=$(mktemp -d)
+export HOME
+trap 'rm -rf -- "$HOME"' EXIT
+bin="$HOME/.local/lib/quartz"
+target/proof/quartz-install install
+target/proof/quartz-setup check
+test -x "$bin/gpu"
+if target/proof/quartz-install install; then exit 1; fi
+"$bin/runner" compositions/document.plan target/proof/document.gem README.md >"$HOME/read"
+test -s "$HOME/read"
+echo 'PASS install, GUI binary verification, overwrite refusal and installed runner'

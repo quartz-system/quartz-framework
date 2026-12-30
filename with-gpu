@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Start the optional display device before granting a GPU display.
+set -eu
+size=$1; shift
+root=$(cd "$(dirname "$0")" && pwd)
+device=$root/../quartz/target/proof/gpu
+dir=$(mktemp -d)
+export QUARTZ_DISPLAY_QUEUE=$dir/display
+if [[ ! -x $device || $root/gpu.rs -nt $device || $root/transfer.rs -nt $device || $root/opengl.rs -nt $device || $root/../quartz/userspace/graphics/scalars.rs -nt $device ]]; then
+    rustc --edition 2024 -O "$root/gpu.rs" -o "$device"
+fi
+"$device" "$QUARTZ_DISPLAY_QUEUE" "$size" &
+pid=$!
+cleanup() {
+    kill "$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    rm -rf -- "$dir"
+}
+trap cleanup EXIT
+for ((i=0;i<200;i++)); do
+    if [[ -f $QUARTZ_DISPLAY_QUEUE.ready ]]; then "$@"; exit; fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep .02
+done
+echo 'GPU unavailable. Retry with ARENA_GPU=0.' >&2
+exit 1

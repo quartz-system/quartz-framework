@@ -1,0 +1,71 @@
+//! Install the Linux preview for the current user. No package manager or root.
+use std::{env, fs, io, os::unix::fs::PermissionsExt, path::Path};
+
+const FILES: [(&str, &[u8]); 2] = [
+    ("runner", include_bytes!("../../quartz/target/proof/runner")),
+    ("gpu", include_bytes!("../../quartz/target/proof/gpu")),
+];
+
+fn install(dir: &Path) -> io::Result<()> {
+    let parent = dir.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".quartz-install-{}", std::process::id()));
+    fs::create_dir(&temp)?;
+    let result = (|| {
+        for (name, bytes) in FILES {
+            let path = temp.join(name);
+            fs::write(&path, bytes)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        if dir.try_exists()? {
+            return Err(io::Error::other("Destination already exists"));
+        }
+        fs::rename(&temp, dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(temp);
+    }
+    result
+}
+
+fn main() -> io::Result<()> {
+    let home = env::var_os("HOME").ok_or(io::Error::other("Missing HOME"))?;
+    let dir = Path::new(&home).join(".local/lib/quartz");
+    if !dir.is_absolute() {
+        return Err(io::Error::other("Expected an absolute HOME"));
+    }
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [arg] if arg == "install" => install(&dir)?,
+        [arg] if arg == "check" => {
+            for (name, bytes) in FILES {
+                if fs::read(dir.join(name))? != bytes {
+                    return Err(io::Error::other("Installed files differ"));
+                }
+            }
+        }
+        #[cfg(gui)]
+        [] => {
+            if !enamel::confirm(
+                "Quartz framework",
+                "Install the experimental Linux framework for this user?\nRunner and graphics helper in ~/.local/lib/quartz\nApplications and profiles stay separate.",
+                "Install",
+            )? {
+                return Ok(());
+            }
+            let result = install(&dir);
+            let msg = match &result {
+                Ok(()) => "Installed in ~/.local/lib/quartz".to_owned(),
+                Err(e) => format!("Installation failed\n{e}"),
+            };
+            enamel::confirm("Quartz framework", &msg, "Close")?;
+            result?;
+        }
+        _ => {
+            return Err(io::Error::other(
+                "Use install or check. Launch without arguments for the GUI build.",
+            ));
+        }
+    }
+    println!("{}", dir.display());
+    Ok(())
+}

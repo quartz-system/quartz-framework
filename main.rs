@@ -1,145 +1,19 @@
-// Linux host for the x86-64 document benchmark.
-use composition::{Image, MAX_GEM, Outcome, Scope};
-use libquartz::{BLOCK, INVALID, Launch, READ, WRITE};
-use std::arch::asm;
+//! Linux broker for quartz applications.
+mod files;
+mod gem;
+mod media;
+mod profile;
+mod volume;
+mod worker;
+
+use composition::{Job, Outcome, SLOTS};
+use libquartz::{BLOCK, INVALID, READ, WRITE};
 use std::io::{self, Read, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
-#[repr(C)]
-struct Filter(u16, u8, u8, u32);
-
-#[repr(C)]
-struct Program {
-    len: u16,
-    filters: *const Filter,
-}
-
 unsafe extern "C" {
+    fn memfd_create(name: *const i8, flags: u32) -> i32;
     fn mmap(addr: usize, size: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> isize;
-    fn mprotect(addr: usize, size: usize, prot: i32) -> i32;
-    fn alarm(seconds: u32) -> u32;
-    fn prctl(op: i32, arg: usize, arg2: usize, arg3: usize, arg4: usize) -> i32;
-}
-
-// The worker can only exchange bytes on its two pipes and terminate.
-fn confine() {
-    const LOAD: u16 = 0x20;
-    const EQUAL: u16 = 0x15;
-    const RET: u16 = 6;
-    let filter = [
-        Filter(LOAD, 0, 0, 4),
-        Filter(EQUAL, 0, 9, 0xc000003e), // AUDIT_ARCH_X86_64
-        Filter(LOAD, 0, 0, 0),
-        Filter(EQUAL, 6, 0, 60), // exit
-        Filter(EQUAL, 0, 2, 0),  // read
-        Filter(LOAD, 0, 0, 16),
-        Filter(EQUAL, 3, 4, 0),
-        Filter(EQUAL, 0, 3, 1), // write
-        Filter(LOAD, 0, 0, 16),
-        Filter(EQUAL, 0, 1, 1),
-        Filter(RET, 0, 0, 0x7fff0000), // allow
-        Filter(RET, 0, 0, 0x50001),    // EPERM
-    ];
-    let program = Program {
-        len: filter.len() as u16,
-        filters: filter.as_ptr(),
-    };
-    unsafe {
-        assert_eq!(prctl(4, 0, 0, 0, 0), 0); // no worker core dumps
-        assert_eq!(prctl(38, 1, 0, 0, 0), 0); // no_new_privs
-        assert_eq!(prctl(22, 2, &program as *const _ as usize, 0, 0), 0);
-    }
-}
-
-extern "C" fn exit(status: u8) -> ! {
-    unsafe { asm!("syscall", in("rax") 60usize, in("rdi") status as usize, options(noreturn)) }
-}
-
-fn transfer(op: usize, mut address: usize, mut len: usize) {
-    while len != 0 {
-        let count: isize;
-        unsafe {
-            asm!("syscall", inlateout("rax") op => count, in("rdi") op,
-                in("rsi") address, in("rdx") len, lateout("rcx") _, lateout("r11") _);
-        }
-        if count <= 0 {
-            exit(125);
-        }
-        address += count as usize;
-        len -= count as usize;
-    }
-}
-
-fn receive(bytes: &mut [u8]) {
-    transfer(0, bytes.as_mut_ptr() as usize, bytes.len());
-}
-
-fn call(op: u32, handle: u32, address: usize, len: usize) -> i32 {
-    if len > BLOCK {
-        return INVALID;
-    }
-    let request = [op, handle, len as u32];
-    transfer(1, request.as_ptr() as usize, size_of_val(&request));
-    if op == WRITE || op == libquartz::RESOLVE {
-        transfer(1, address, len);
-    }
-    let mut answer = [0; 4];
-    receive(&mut answer);
-    let count = i32::from_le_bytes(answer);
-    if op == READ && count > 0 {
-        if count as usize > len {
-            exit(125);
-        }
-        transfer(0, address, count as usize);
-    }
-    count
-}
-
-unsafe extern "C" fn read(handle: u32, ptr: *mut u8, len: usize) -> i32 {
-    call(READ, handle, ptr as usize, len)
-}
-
-unsafe extern "C" fn resolve(handle: u32, ptr: *const u8, len: usize) -> i32 {
-    call(libquartz::RESOLVE, handle, ptr as usize, len)
-}
-
-extern "C" fn seal(handle: u32) -> i32 {
-    call(libquartz::SEAL, handle, 0, 0)
-}
-
-unsafe extern "C" fn write(handle: u32, ptr: *const u8, len: usize) -> i32 {
-    call(WRITE, handle, ptr as usize, len)
-}
-
-// Only integer fields cross the pipe. Function addresses are local to the worker.
-fn worker() -> ! {
-    let mut header = [0; 8];
-    receive(&mut header);
-    let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-    assert!((1..=MAX_GEM).contains(&len));
-    let mut env = Scope::EMPTY.launch(read, write, exit, seal, resolve);
-    env.count = u32::from_le_bytes(header[4..].try_into().unwrap());
-    assert!(env.count as usize <= env.bindings.len());
-    // Binding contains only integers and has no padding (libquartz layout assertion).
-    unsafe {
-        receive(std::slice::from_raw_parts_mut(
-            env.bindings.as_mut_ptr().cast(),
-            size_of_val(&env.bindings),
-        ));
-        let mut package = vec![0; len];
-        receive(&mut package);
-        let image = Image::parse(&package).unwrap();
-        let len = image.size();
-        let code = mmap(0, len, 3, 0x22, -1, 0);
-        assert_ne!(code, -1);
-        image.load(std::slice::from_raw_parts_mut(code as *mut u8, len));
-        assert_eq!(mprotect(code as usize, image.writable(), 5), 0);
-        let start: extern "C" fn(&Launch) -> ! = std::mem::transmute(code);
-        alarm(2);
-        confine();
-        start(&env)
-    }
 }
 
 fn output(bytes: &[u8]) -> i32 {
@@ -148,59 +22,34 @@ fn output(bytes: &[u8]) -> i32 {
         .map_or(libquartz::GONE, |_| bytes.len() as i32)
 }
 
-mod volume;
+const SNAPSHOT_LIMIT: usize = 768 * 1024 * 1024;
 
-mod gem;
+fn bounded_plan(path: &str) -> io::Result<Vec<u8>> {
+    gem::bounded(std::fs::File::open(path)?, 8192)
+}
+
 fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--worker") {
-        worker();
-    }
-    let (bundle, volume, destination, parts) = match &args[1..] {
-        [cmd, op, plan, app, id, policy, docs @ ..] if cmd == "gem" && op == "run-verified" => {
-            return execute(gem::verified(plan, app, id, policy, docs)?, None, None);
-        }
-        [cmd, op, args @ ..]
-            if cmd == "gem"
-                && matches!(op.as_str(), "publish" | "promote" | "audit" | "rotate") =>
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (bundle, volume, destination, parts) = match args.as_slice() {
+        [cmd, ..] if cmd == "--worker" => worker::start(),
+        [cmd, rest @ ..] if cmd == "profile" => return profile::command(rest),
+        [cmd, op, parts @ ..] if cmd == "gem" && op == "run" => (true, None, None, parts),
+        [cmd, rest @ ..] if cmd == "gem" => return gem::command(rest),
+        [flag, volume, cmd, session, app, plan, asset]
+            if flag == "--volume" && matches!(cmd.as_str(), "--packed" | "--mount") =>
         {
-            return gem::admin::run(op, args);
-        }
-        [cmd, op, args @ ..] if cmd == "gem" && op == "rebuild" => return gem::rebuild(args),
-        [cmd, op, args @ ..] if cmd == "gem" && op == "manifest" => return gem::manifest(args),
-        [cmd, op, root] if cmd == "gem" && matches!(op.as_str(), "list" | "watch") => {
-            return match gem::list(root.as_ref(), op == "watch") {
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                result => result,
-            };
-        }
-        [cmd, op, parts @ ..] if cmd == "gem" && op == "run" && parts.len() >= 2 => {
-            (true, None, None, parts)
-        }
-        [cmd, op, root, args @ ..]
-            if cmd == "gem"
-                && matches!(
-                    op.as_str(),
-                    "install"
-                        | "install-from"
-                        | "update"
-                        | "rollback"
-                        | "attach"
-                        | "detach"
-                        | "sync"
-                        | "status"
-                        | "verify"
-                        | "pin"
-                        | "unpin"
-                        | "export"
-                ) =>
-        {
-            return gem::change(root, op, args);
-        }
-        [cmd, ..] if cmd == "gem" => {
-            return Err(io::Error::other(
-                "gem list|watch ROOT | gem install|update ROOT NAME.gem VERSION FILE | gem rollback ROOT NAME.gem | gem run PLAN PATH [DOCUMENT ...]",
-            ));
+            let disk = gem::portable::Volume::open(app)?;
+            let mut data = vec![bounded_plan(session)?, disk.main()?, bounded_plan(plan)?];
+            let used: usize = data.iter().map(Vec::len).sum();
+            if !composition::gem::asset(asset) || used > SNAPSHOT_LIMIT {
+                return Err(io::Error::other("invalid packed launch"));
+            }
+            if cmd == "--mount" {
+                let parts = [&data[0][..], &data[1], &data[2]];
+                std::process::exit(disk.mount(asset, volume, &parts)? as i32);
+            }
+            data.push(disk.entry("assets/", asset, SNAPSHOT_LIMIT - used)?);
+            return execute(data, Some(volume), None);
         }
         [flag, path, parts @ ..] if flag == "--volume" => (false, Some(path), None, parts),
         [flag, path, parts @ ..] if flag == "--publish" => {
@@ -214,21 +63,25 @@ fn main() -> io::Result<()> {
         ));
     }
     // Keep the preview's launch snapshots bounded, even for special files.
-    let mut remaining = 6 * 1024 * 1024;
+    let mut remaining = SNAPSHOT_LIMIT;
     let mut data = Vec::new();
-    let release = if bundle {
-        Some(gem::open(parts[1].as_ref())?)
+    let source = if bundle {
+        Some(gem::Bundle::open(&parts[1])?)
     } else {
         None
     };
-    for path in parts {
-        let mut bytes = Vec::new();
-        let file = match (&release, data.len(), path.strip_prefix("--asset=")) {
-            (Some(dir), 1, _) => dir.file("main")?,
-            (Some(dir), 2, Some(key)) if parts.len() == 3 => dir.asset(key)?,
-            _ => std::fs::File::open(path)?,
+    for (i, path) in parts.iter().enumerate() {
+        let bytes = match (&source, i, path.strip_prefix("--asset=")) {
+            (Some(app), 1, _) => app.executable()?,
+            (Some(app), 2, Some(key)) if parts.len() == 3 => app.asset(key, remaining)?,
+            _ => {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?
+                    .take(remaining as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                bytes
+            }
         };
-        file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > remaining {
             std::process::exit(20);
         }
@@ -246,14 +99,14 @@ fn execute(
     let parts: Vec<_> = data.iter().map(Vec::as_slice).collect();
 
     if let Some(path) = volume {
-        std::process::exit(volume::run(path, &parts)? as i32);
+        std::process::exit(volume::run(path, &parts, None)? as i32);
     }
-    let mut drafts = Box::new([[0u8; composition::layout::SNAPSHOT]; 2]);
+    let mut drafts = Box::new([[0u8; 128 * 1024 + composition::layout::META]; 2]);
     let status = composition::session(&parts, None, None, &mut [], &mut drafts, run, |bytes| {
         let Some(path) = destination else {
             return true;
         };
-        match publish(path, bytes) {
+        match files::publish(path, bytes) {
             Ok(()) => true,
             Err(err) => {
                 eprintln!("Cannot publish {}: {err}", path.display());
@@ -264,232 +117,332 @@ fn execute(
     std::process::exit(status as i32)
 }
 
-// Only the broker knows the host path. Never truncate the previous file.
-fn publish(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    use std::fs;
-    use std::os::unix::fs::OpenOptionsExt;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let directory = fs::File::open(parent)?;
-    let tmp = parent.join(format!(".quartz-{}.tmp", std::process::id()));
-    if path.file_name().is_none() || tmp.file_name() == path.file_name() {
-        return Err(io::Error::other("reserved temporary path"));
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    ready: i16,
+}
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+}
+
+fn backing() -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { memfd_create(c"quartz".as_ptr(), 1) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    match path.symlink_metadata() {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::other("destination must be a regular file"));
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn cpu_ms(pid: u32) -> Option<u64> {
+    unsafe extern "C" {
+        fn clock_getcpuclockid(pid: i32, id: *mut i32) -> i32;
+        fn clock_gettime(id: i32, ts: *mut i64) -> i32;
+    }
+    let mut id = 0;
+    let mut ts = [0i64; 2];
+    unsafe {
+        if clock_getcpuclockid(pid as i32, &mut id) != 0 || clock_gettime(id, ts.as_mut_ptr()) != 0
+        {
+            return None;
         }
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => (),
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result?;
-    // Rename is the visibility boundary. A later sync error cannot undo it.
-    if let Err(err) = directory.sync_all() {
-        eprintln!("Published but directory sync failed: {err}");
-    }
-    Ok(())
+    Some(ts[0] as u64 * 1000 + ts[1] as u64 / 1000000)
 }
 
-struct Progress {
-    active: usize,
-    waiting: usize,
-    epoch: u64,
-    deadlocked: bool,
+struct Worker {
+    heap: std::fs::File,
+    committed: usize,
+    child: std::process::Child,
+    socket: UnixStream,
+    start: std::time::Instant,
+    frame: std::time::Instant,
+    read_bytes: usize,
+    bytes: [u8; 12 + BLOCK],
+    used: usize,
+    pending: bool,
 }
 
-struct Wake {
-    lock: std::sync::Mutex<Progress>,
-    changed: std::sync::Condvar,
-}
-
-impl Wake {
-    // Once a peer moves bytes or closes, every sleeper must recheck readiness
-    // before it can count toward a deadlock again.
-    fn notify(&self, finished: bool) {
-        let mut state = self.lock.lock().unwrap();
-        if finished {
-            state.active -= 1;
-        }
-        state.epoch += 1;
-        state.waiting = 0;
-        self.changed.notify_all();
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
 
-    fn wait(&self, scope: &Scope) -> io::Result<()> {
-        let mut state = self.lock.lock().unwrap();
-        while !state.deadlocked && !scope.ready() {
-            state.waiting += 1;
-            if state.waiting == state.active {
-                state.deadlocked = true;
-                self.changed.notify_all();
-                break;
+impl Worker {
+    fn start(job: &Job, shared: &mut Option<std::fs::File>) -> io::Result<Self> {
+        let heap = backing()?;
+        let region = if job.scope.shared().is_some() {
+            if shared.is_none() {
+                let file = backing()?;
+                file.set_len(libquartz::SHARED_SIZE as u64)?;
+                *shared = Some(file);
             }
-            let epoch = state.epoch;
-            state = self
-                .changed
-                .wait_while(state, |s| !s.deadlocked && epoch == s.epoch)
-                .unwrap();
+            Stdio::from(shared.as_ref().unwrap().try_clone()?)
+        } else {
+            Stdio::null()
+        };
+        let (socket, peer) = UnixStream::pair()?;
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--worker")
+            .env_clear()
+            .stdin(Stdio::from(heap.try_clone()?))
+            .stderr(region)
+            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .spawn()?;
+        let mut w = Self {
+            heap,
+            committed: 0,
+            child,
+            socket,
+            start: std::time::Instant::now(),
+            frame: std::time::Instant::now(),
+            read_bytes: 0,
+            bytes: [0; 12 + BLOCK],
+            used: 0,
+            pending: false,
+        };
+        worker::send(&mut w.socket, job)?;
+        w.socket.set_nonblocking(true)?;
+        Ok(w)
+    }
+
+    fn header(&self) -> [u32; 3] {
+        core::array::from_fn(|i| {
+            u32::from_le_bytes(self.bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        })
+    }
+
+    fn status(&mut self) -> io::Result<Outcome> {
+        let status = self.child.wait()?;
+        Ok(status
+            .code()
+            .map_or(Outcome::Fault, |n| Outcome::Exit(n as u8)))
+    }
+
+    // A partial message must never block another worker.
+    fn receive(&mut self) -> io::Result<Option<Outcome>> {
+        if self.pending {
+            return if self.child.try_wait()?.is_some() {
+                self.status().map(Some)
+            } else {
+                Ok(None)
+            };
         }
-        if state.deadlocked {
-            return Err(io::ErrorKind::WouldBlock.into());
+        loop {
+            let mut end = 12;
+            if self.used >= 12 {
+                let [op, _, n] = self.header();
+                if n as usize > BLOCK {
+                    return Ok(Some(Outcome::HostFailure));
+                }
+                if matches!(op, WRITE | libquartz::RESOLVE) {
+                    end += n as usize;
+                }
+                if self.used == end {
+                    self.pending = true;
+                    return Ok(None);
+                }
+            }
+            match self.socket.read(&mut self.bytes[self.used..end]) {
+                Ok(0) => return self.status().map(Some),
+                Ok(n) => self.used += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(())
     }
 }
 
+fn graphics_queue() -> Option<composition::gpu::Queue> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::env::var_os("QUARTZ_DISPLAY_QUEUE")?)
+        .ok()?;
+    let size = composition::gpu::SIZE;
+    if file.metadata().ok()?.len() != size as u64 {
+        return None;
+    }
+    unsafe {
+        let p = mmap(0, size, 3, 1, file.as_raw_fd(), 0);
+        (p > 0).then(|| composition::gpu::Queue::new(p as *mut u8))
+    }
+}
 fn run(group: &mut composition::Group) {
-    let active = group.iter().flatten().count();
-    let wake = &Wake {
-        lock: std::sync::Mutex::new(Progress {
-            active,
-            waiting: 0,
-            epoch: 0,
-            deadlocked: false,
-        }),
-        changed: std::sync::Condvar::new(),
-    };
-    std::thread::scope(|threads| {
-        for job in group.iter_mut().flatten() {
-            threads.spawn(move || {
-                let outcome =
-                    broker(&job.image, &mut job.scope, wake).unwrap_or(Outcome::HostFailure);
-                job.finish(outcome);
-                wake.notify(true);
-            });
+    let mut window = media::Window::default();
+    let mut gpu = graphics_queue();
+    let mut sound = media::Sound::default();
+    let mut processes = composition::Processes::default();
+    let mut shared = None;
+    let mut workers: [Option<Worker>; SLOTS] = core::array::from_fn(|i| {
+        let job = group[i].as_mut()?;
+        match Worker::start(job, &mut shared) {
+            Ok(w) => Some(w),
+            Err(_) => {
+                job.finish(Outcome::HostFailure);
+                None
+            }
         }
     });
-}
-
-fn broker(image: &Image, scope: &mut Scope, wake: &Wake) -> io::Result<Outcome> {
-    let env = scope.launch(read, write, exit, seal, resolve);
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--worker")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let result = exchange(&mut child, image, &env, scope, wake);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    if status.signal() == Some(14) {
-        return Ok(Outcome::Timeout);
-    }
-    if result
-        .as_ref()
-        .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock)
-    {
-        return Ok(Outcome::Deadlock);
-    }
-    result?;
-    Ok(status
-        .code()
-        .map_or(Outcome::Fault, |n| Outcome::Exit(n as u8)))
-}
-
-fn exchange(
-    child: &mut std::process::Child,
-    image: &Image,
-    env: &Launch,
-    scope: &mut Scope,
-    wake: &Wake,
-) -> io::Result<()> {
-    let mut pipe = child.stdout.take().unwrap();
-    let mut reply = child.stdin.take().unwrap();
-    reply.write_all(&(image.package.len() as u32).to_le_bytes())?;
-    reply.write_all(&env.count.to_le_bytes())?;
-    unsafe {
-        reply.write_all(std::slice::from_raw_parts(
-            env.bindings.as_ptr().cast(),
-            size_of_val(&env.bindings),
-        ))?;
-    }
-    reply.write_all(image.package)?;
-    let mut request = [0; 12];
-    let mut buffer = [0; BLOCK];
-    let start = std::time::Instant::now();
-    std::thread::scope(|threads| {
-        let mut running = None;
-        let mut generation = 0u32;
-        while pipe.read(&mut request[..1])? != 0 {
-            pipe.read_exact(&mut request[1..])?;
-            let op = u32::from_le_bytes(request[..4].try_into().unwrap());
-            let handle = u32::from_le_bytes(request[4..8].try_into().unwrap());
-            let len = u32::from_le_bytes(request[8..].try_into().unwrap()) as usize;
-            if len > BLOCK {
-                return Err(io::Error::other("oversized message"));
-            }
-            let payload = &mut buffer[..len];
-            let answer = match op {
-                READ => scope.read(handle, payload, || start.elapsed().as_millis() as u64),
-                libquartz::SEAL if len == 0 => scope.seal(handle),
-                libquartz::RESOLVE => {
-                    pipe.read_exact(payload)?;
-                    match payload {
-                        [libquartz::SPAWN, ..]
-                            if running.is_some() || generation == i32::MAX as u32 =>
-                        {
-                            libquartz::FULL
-                        }
-                        [libquartz::SPAWN, grants @ ..] => match scope.child(handle, grants) {
-                            Err(error) => error,
-                            Ok(mut job) => {
-                                let worker = std::thread::Builder::new().spawn_scoped(
-                                    threads,
-                                    move || {
-                                        let result = broker(&job.image, &mut job.scope, wake)
-                                            .unwrap_or(Outcome::HostFailure);
-                                        job.finish(result);
-                                        result
-                                    },
-                                )?;
-                                running = Some(worker);
-                                generation += 1;
-                                generation as i32
-                            }
-                        },
-                        [libquartz::WAIT] if generation == handle => match running.take() {
-                            Some(worker) => {
-                                worker.join().unwrap_or(Outcome::HostFailure).code() as i32
-                            }
-                            None => libquartz::GONE,
-                        },
-                        [libquartz::WAIT] => libquartz::GONE,
-                        [libquartz::WAIT, ..] => INVALID,
-                        _ => scope.resolve(handle, payload),
-                    }
-                }
-                WRITE => {
-                    pipe.read_exact(payload)?;
-                    scope.write(handle, payload, output)
-                }
-                _ => INVALID,
+    loop {
+        let mut progress = false;
+        let mut fds = [PollFd::default(); SLOTS];
+        let mut count = 0;
+        let mut runnable = false;
+        let mut wait = -1;
+        for i in 0..SLOTS {
+            let Some(mut w) = workers[i].take() else {
+                continue;
             };
-            if answer == libquartz::AGAIN {
-                wake.wait(scope)?;
-            } else if answer > 0 {
-                wake.notify(false);
+            let job = group[i].as_mut().unwrap();
+            // Allow one bounded loading interval per frame, even on a headless run.
+            let limit = if w.read_bytes >= 256 * 1024 {
+                10000
+            } else {
+                2000
+            };
+            let elapsed = w.frame.elapsed().as_millis();
+            if elapsed >= limit {
+                job.finish(Outcome::Timeout);
+                progress = true;
+                continue;
             }
-            reply.write_all(&answer.to_le_bytes())?;
-            if op == READ && answer > 0 {
-                reply.write_all(&payload[..answer as usize])?;
+            let remaining = (limit - elapsed) as i32;
+            if wait < 0 || remaining < wait {
+                wait = remaining;
             }
+            if let Some(outcome) = w.receive().unwrap_or(Some(Outcome::HostFailure)) {
+                job.finish(outcome);
+                progress = true;
+                continue;
+            }
+            // Watch blocked workers for hangup too.
+            fds[count] = PollFd {
+                fd: w.socket.as_raw_fd(),
+                events: i16::from(!w.pending),
+                ready: 0,
+            };
+            count += 1;
+            runnable |= !w.pending;
+            if w.pending && job.scope.ready() {
+                let [op, handle, n] = w.header();
+                let data = &mut w.bytes[12..12 + n as usize];
+                let scope = &mut job.scope;
+                let mode = scope.mode();
+                let answer = match op {
+                    WRITE if scope.capture(handle) => window.capture(data),
+                    READ if scope.input(handle) => window.poll(mode, data),
+                    READ => {
+                        let pixels = if scope.graphics(handle) {
+                            gpu.as_mut().and_then(|q| q.read_pixels(data))
+                        } else {
+                            None
+                        };
+                        pixels.unwrap_or_else(|| {
+                            scope.read(
+                                handle,
+                                data,
+                                || w.start.elapsed().as_millis() as u64,
+                                || cpu_ms(w.child.id()),
+                            )
+                        })
+                    }
+                    WRITE if data == b"QGL" && scope.graphics(handle) => {
+                        if gpu.as_mut().is_some_and(|q| q.open_gl()) {3} else {-1}
+                    }
+                    WRITE => scope
+                        .playback(
+                            gpu.is_some(),
+                            handle,
+                            data,
+                            |pos, b, renew| {
+                                let ok = if pos == usize::MAX {
+                                    gpu.as_mut().is_some_and(|q| {
+                                        q.push(mode, b, |pixels| window.show(mode, 0, pixels))
+                                    })
+                                } else {
+                                    window.show(mode, pos, b)
+                                };
+                                if ok && renew {
+                                    w.read_bytes = 0;
+                                    w.frame = std::time::Instant::now()
+                                }
+                                ok
+                            },
+                            |b| sound.play(b),
+                        )
+                        .unwrap_or_else(|| scope.write(handle, data, output)),
+                    libquartz::RESOLVE if data == [libquartz::GROW] => {
+                        match composition::growth(w.committed, handle) {
+                            Err(e) => e,
+                            Ok(end) if w.heap.set_len(end as u64).is_ok() => {
+                                let base = libquartz::HEAP_BASE + w.committed;
+                                w.committed = end;
+                                base as i32
+                            }
+                            _ => libquartz::FULL,
+                        }
+                    }
+                    libquartz::SEAL if n == 0 => scope.seal(handle),
+                    libquartz::RESOLVE
+                        if matches!(
+                            data.first(),
+                            Some(&libquartz::SPAWN | &libquartz::WAIT | &libquartz::TERMINATE)
+                        ) =>
+                    {
+                        processes.request(group, i, handle, data, |slot, job| {
+                            workers[slot] =
+                                job.and_then(|job| Worker::start(job, &mut shared).ok());
+                            job.is_none() || workers[slot].is_some()
+                        })
+                    }
+                    libquartz::RESOLVE => scope.resolve(handle, data),
+                    _ => INVALID,
+                };
+                if op == READ && answer > 0 {
+                    w.read_bytes += answer as usize;
+                }
+                if answer != libquartz::AGAIN {
+                    progress = true;
+                    if w.socket.write_all(&answer.to_le_bytes()).is_err()
+                        || (op == READ
+                            && answer > 0
+                            && w.socket.write_all(&data[..answer as usize]).is_err())
+                    {
+                        group[i].as_mut().unwrap().finish(Outcome::HostFailure);
+                        continue;
+                    }
+                    w.pending = false;
+                    w.used = 0;
+                }
+            }
+            workers[i] = Some(w);
         }
-        Ok(())
-    })
+        if progress {
+            continue;
+        }
+        if runnable && unsafe { poll(fds.as_mut_ptr(), count, wait) } >= 0 {
+            continue;
+        }
+        if runnable && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        for job in group.iter_mut().flatten().filter(|j| !j.finished()) {
+            job.finish(if !runnable {
+                Outcome::Deadlock
+            } else {
+                Outcome::HostFailure
+            });
+        }
+        return;
+    }
 }

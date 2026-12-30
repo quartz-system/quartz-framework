@@ -1,0 +1,38 @@
+name: Engineering budget
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  budget:
+    name: Line budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: quartz-framework
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: quartz-system/quartz
+          ref: main
+          path: quartz
+          persist-credentials: false
+      - name: Check nonblank lines
+        run: |
+          sha256sum --check <<'SUMS'
+          b14479e1671a90a16980d937204ae02eb2541a83e4bca78aad948d673b145a4f  quartz/tools/budget/ci.rs
+          9b6c3d789c4fcdc0649a3c86e2b3735c8b216250bc3fadd200b08bb64617cc45  quartz/tools/budget/count.rs
+          SUMS
+          rustc --edition 2024 quartz/tools/budget/ci.rs -o budget
+          ./budget quartz-framework ${{ github.event_name == 'pull_request' && 'base' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

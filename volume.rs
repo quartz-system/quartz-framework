@@ -1,11 +1,19 @@
 //! Host adapter for the same chert image used by the native VirtIO provider.
-use composition::{
-    layout,
-    store::{Disk, Sector, Store},
-};
+use composition::store::{Disk, Sector, Store};
 use std::{fs::File, io, os::unix::fs::FileExt};
 
-struct Image(File, u64);
+pub(crate) struct Image(pub File, pub u64);
+impl Image {
+    pub fn open(path: &str, write: bool) -> io::Result<Self> {
+        let file = crate::files::regular(path.as_ref(), write)?;
+        let meta = file.metadata()?;
+        if meta.len() % 512 != 0 {
+            return Err(io::Error::other("expected a sector-aligned regular image"));
+        }
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Self(file, meta.len() / 512))
+    }
+}
 
 impl Disk for Image {
     fn sectors(&self) -> u64 {
@@ -30,22 +38,29 @@ impl Disk for Image {
     }
 }
 
-pub fn run(path: &str, parts: &[&[u8]]) -> io::Result<u8> {
+pub fn run(
+    path: &str,
+    parts: &[&[u8]],
+    assets: Option<&composition::cache::Assets>,
+) -> io::Result<u8> {
     if !parts[0].starts_with(b"QSESSION 1\ndirectory disk\n") {
         return Ok(20);
     }
-    let file = File::options().read(true).write(true).open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() % 512 != 0 {
+    let mut image = match Image::open(path, true) {
+        Ok(image) => image,
+        Err(err) => {
+            eprintln!("{err}");
+            return Ok(28);
+        }
+    };
+    let Some(size) = composition::store::capacity(&mut image) else {
         return Ok(28);
-    }
-    file.try_lock().map_err(io::Error::from)?;
-    let mut image = Image(file, meta.len() / 512);
-    let mut bytes = [0; layout::META];
+    };
+    let mut bytes = vec![0; size];
     let Some((mut store, len)) = Store::mount(&mut image, true, &mut bytes) else {
         return Ok(28);
     };
-    let cache = std::sync::Mutex::new(composition::cache::Cache::new(image));
+    let cache = std::sync::Mutex::new(composition::cache::Cache::new(image, store.checked));
     let access = |id, bytes: Option<&Sector>| {
         Some(
             cache
@@ -55,15 +70,26 @@ pub fn run(path: &str, parts: &[&[u8]]) -> io::Result<u8> {
                 .unwrap_or_else(|| std::process::exit(27)),
         )
     };
-    let io = store
-        .indexed()
-        .then_some(&access as &composition::cache::Io);
-    let mut buffer = if parts[0].starts_with(composition::LAUNCH) {
-        vec![0; layout::PAYLOAD]
+    let backing = composition::cache::Io {
+        assets,
+        access: &access,
+        large: store.large,
+    };
+    let io = store.indexed().then_some(&backing);
+    let mut buffer = if parts[0].starts_with(composition::LAUNCH)
+        || parts[0].starts_with(b"QSESSION 1\ndirectory disk\nmount ")
+        || parts[0].starts_with(b"QSESSION 1\ndirectory disk\nexec ")
+    {
+        vec![0; composition::MAX_GEM + size.max(composition::layout::DEFAULT_INDEX)]
     } else {
         Vec::new()
     };
-    let mut drafts = [[0; layout::META]; 2];
+    let size = if store.indexed() && !store.checked {
+        size - 4
+    } else {
+        size
+    };
+    let mut drafts = [vec![0; size], vec![0; size]];
     Ok(composition::session(
         parts,
         Some(&bytes[..len]),
