@@ -1,8 +1,21 @@
 # Linux preview host
 
-[Download the Linux preview](https://github.com/quartz-system/quartz-framework/releases/tag/linux-preview-1) · [Contributing](CONTRIBUTING.md)
+[Linux preview downloads](https://store.quartz-os.org/linux-preview-1/) · [Contributing](CONTRIBUTING.md)
 
-Download `quartz-install`, make it executable with `chmod +x quartz-install`, then run `./quartz-install install` and `./quartz-install check` as your normal user. The release includes a separate launcher for Xonotic. Keep the launcher files beside `Xonotic.gem` and run `./run-linux.sh`.
+On x86-64 Linux, download `quartz-install` and run these commands as your normal user.
+
+```sh
+chmod +x quartz-install
+./quartz-install install
+./quartz-install check
+export PATH="$HOME/.local/bin:$PATH"
+gem install xonotic
+gem run xonotic
+```
+
+If a command named `gem` already exists, the installer prints the alternative name `quartz-gem`. Use it for both commands. To use a direct download, keep its filename and run `gem run ./Xonotic.gem`. The CLI fetches a small verified launcher on first use. For offline use, unpack `xonotic-launcher.tar` beside the gem and run `./run-linux.sh`.
+
+The preview catalog pins one game and its launcher by SHA-256. `QUARTZ_DEPOT` can point to an HTTPS mirror containing those exact files. The CLI saves the game in `~/Applications` and leaves existing installations alone. The framework lives in `~/.local/lib/quartz`. This snapshot has no automatic upgrades. Run only trusted local files.
 
 Build from the sibling quartz checkout with `cargo run --offline -- demo`. The public quartz sources and the independent depth checkout must be available locally.
 

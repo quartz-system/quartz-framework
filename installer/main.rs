@@ -1,7 +1,11 @@
 //! Install the Linux preview for the current user. No package manager or root.
 use std::{env, fs, io, os::unix::fs::PermissionsExt, path::Path};
 
-const FILES: [(&str, &[u8]); 4] = [
+const FILES: [(&str, &[u8]); 5] = [
+    (
+        "gem",
+        include_bytes!("../../quartz/target/proof/quartz-gem"),
+    ),
     ("with-gpu", include_bytes!("../with-gpu")),
     (
         "folder.gem",
@@ -14,6 +18,12 @@ const FILES: [(&str, &[u8]); 4] = [
 fn install(dir: &Path) -> io::Result<()> {
     let parent = dir.parent().unwrap();
     fs::create_dir_all(parent)?;
+    let bin = parent.parent().unwrap().join("bin");
+    fs::create_dir_all(&bin)?;
+    let collision = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .any(|p| p.join("gem").is_file())
+        || bin.join("gem").symlink_metadata().is_ok();
+    let name = if collision { "quartz-gem" } else { "gem" };
     let temp = parent.join(format!(".quartz-install-{}", std::process::id()));
     fs::create_dir(&temp)?;
     let result = (|| {
@@ -28,7 +38,16 @@ fn install(dir: &Path) -> io::Result<()> {
         if dir.try_exists()? {
             return Err(io::Error::other("Destination already exists"));
         }
-        fs::rename(&temp, dir)
+        fs::rename(&temp, dir)?;
+        if let Err(e) = std::os::unix::fs::symlink(dir.join("gem"), bin.join(name)) {
+            fs::rename(dir, &temp)?;
+            return Err(e);
+        }
+        println!(
+            "CLI installed at {}. Include ~/.local/bin in PATH.",
+            bin.join(name).display()
+        );
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(temp);

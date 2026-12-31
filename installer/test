@@ -8,6 +8,8 @@ bin="$HOME/.local/lib/quartz"
 target/proof/quartz-install install
 target/proof/quartz-setup check
 test -x "$bin/gpu"
+test -x "$bin/gem"
+test -L "$HOME/.local/bin/gem" || test -L "$HOME/.local/bin/quartz-gem"
 test -x "$bin/with-gpu"
 test -f "$bin/folder.gem"
 target/proof/quartz-install check

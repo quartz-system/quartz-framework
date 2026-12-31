@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 out=../../quartz/target/proof
 rustc --edition 2024 -O ../gpu.rs -o "$out/gpu"
+rustc --edition 2024 -O client.rs -o "$out/quartz-gem"
 rustc --edition 2024 -O main.rs -o "$out/quartz-install"
 rustc --edition 2024 -O --crate-name enamel --crate-type lib ../../enamel/lib.rs -o "$out/libenamel.rlib"
 rustc --edition 2024 -O main.rs --cfg gui --extern enamel="$out/libenamel.rlib" -o "$out/quartz-setup"
