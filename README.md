@@ -1,6 +1,8 @@
 # Linux preview host
 
-[Contributing](CONTRIBUTING.md)
+[Download the Linux preview](https://github.com/quartz-system/quartz-framework/releases/tag/linux-preview-1) · [Contributing](CONTRIBUTING.md)
+
+Download `quartz-install`, make it executable with `chmod +x quartz-install`, then run `./quartz-install install` and `./quartz-install check` as your normal user. The release includes a separate launcher for Xonotic. Keep the launcher files beside `Xonotic.gem` and run `./run-linux.sh`.
 
 Build from the sibling quartz checkout with `cargo run --offline -- demo`. The public quartz sources and the independent depth checkout must be available locally.
 
@@ -116,7 +118,7 @@ Quartz applications target the same interfaces on each supported host. Host adap
 
 Run `cargo run --offline -- demo` in the sibling quartz checkout first. From this checkout run `installer/build` with stable Rust and the X11 development library installed. Run `installer/test` to exercise a temporary home.
 
-The two executables in the sibling `quartz/target/proof` directory embed the runner and GPU helper. Choose `quartz-install install` for a terminal or launch `quartz-setup` for the standalone Enamel dialog under X11 or XWayland. The CLI executable has no X11 link dependency. Use `quartz-install check` to compare installed files with the embedded copies.
+The two executables in the sibling `quartz/target/proof` directory embed the runner, GPU helper, display launcher and folder gem. Choose `quartz-install install` for a terminal or launch `quartz-setup` for the standalone Enamel dialog under X11 or XWayland. The CLI executable has no X11 link dependency. Use `quartz-install check` to compare installed files with the embedded copies.
 
 Setup installs under `~/.local/lib/quartz` and refuses an existing destination. It leaves profiles, gems and shell startup files alone. Use `~/.local/lib/quartz/runner` directly. Updating, desktop registration and system-wide setup are pending.
 
@@ -138,3 +140,52 @@ Uploads are capped at 64 MiB and pixel transfers support row alignment
 with default row length and no skips. Uploads and
 queries are synchronous. This experimental path has no conformance or
 performance guarantee. See the Xonotic recipe for the GPU tests.
+
+## Scoped UDP
+
+Declare `udp datagram 1 duplex optional` in the application imports. The
+trusted launcher can grant a single peer with a plan line such as
+`udp udp 192.0.2.42:26000`. The first word names the binding. Omitting
+the line keeps POSIX UDP private to the process. Each grant is scoped to
+its worker and uses a connected, nonblocking IPv4 or IPv6 socket on the Linux host.
+
+Each write sends one datagram and each read consumes one reply. The maximum
+payload is 4096 bytes. An empty queue returns WOULD_BLOCK. MATCH_PEER takes
+four IPv4 or sixteen IPv6 octets followed by a big-endian port. It checks the existing grant
+without changing it. Sealing releases the socket. The POSIX adapter reserves
+the role `udp` for one outbound socket per address family. Other applications can
+use the bound interface directly. Hosting, multicast and broadcast are
+outside this interface.
+
+For multiple peers, the trusted plan can use `udp udp-list` with
+`QUARTZ_UDP_PEERS` set to a space-separated list of numeric IPv4:port or [IPv6]:port pairs
+in the broker environment. Without both, the list grants nothing.
+MATCH_PEER returns 1 for a list match and 0 for a single peer. A negative
+result denies the destination. List reads and writes include a six-byte
+IPv4 and port prefix in network byte order. IPv6 uses four zero bytes,
+the sixteen address bytes and a two-byte port. The broker checks every write
+and accepts replies only from peers contacted on that socket. The list is
+fixed at launch. Discovery policy belongs to the launcher.
+
+### Resizable OpenGL windows
+
+With the Linux host OpenGL provider the plan selects an initial window size.
+The broker passes the X11 window ID directly to the EGL helper. Compatible
+drivers swap the window buffers without a per-frame CPU transfer. The
+software presentation fallback uses a pbuffer and an X11 image. Force
+that path with `QUARTZ_GL_COPY=1`. Both keep the context across resizes. Input event 5 carries the new drawable width and height
+in `dx` and `dy`. Use those dimensions for the next viewport and projection.
+The provider reserves a sparse 256 MiB frame region for up to 8192 × 8192 RGBA
+pixels. Native QEMU and fixed-size software displays keep their original limits.
+
+## Linux session controls
+
+Alt+Enter requests fullscreen from the X11 window manager. The resulting
+resize event sets the drawable size.
+
+A trusted launcher can set `QUARTZ_IMPORT_HELPER` to an absolute executable
+path for a mounted session. Opening `assets/import/NAME` invokes the helper
+with one leaf name. It must enforce its own allowlist and write approved
+bytes to stdout. The runner caches the first four distinct results, including
+failures, for the session. Each call can block for 30 seconds and return up
+to 64 MiB. Leave the variable unset to disable imports.

@@ -1,7 +1,12 @@
 //! Install the Linux preview for the current user. No package manager or root.
 use std::{env, fs, io, os::unix::fs::PermissionsExt, path::Path};
 
-const FILES: [(&str, &[u8]); 2] = [
+const FILES: [(&str, &[u8]); 4] = [
+    ("with-gpu", include_bytes!("../with-gpu")),
+    (
+        "folder.gem",
+        include_bytes!("../../quartz/target/proof/folder.gem"),
+    ),
     ("runner", include_bytes!("../../quartz/target/proof/runner")),
     ("gpu", include_bytes!("../../quartz/target/proof/gpu")),
 ];
@@ -15,7 +20,10 @@ fn install(dir: &Path) -> io::Result<()> {
         for (name, bytes) in FILES {
             let path = temp.join(name);
             fs::write(&path, bytes)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(if name.ends_with(".gem") { 0o644 } else { 0o755 }),
+            )?;
         }
         if dir.try_exists()? {
             return Err(io::Error::other("Destination already exists"));
@@ -61,9 +69,7 @@ fn main() -> io::Result<()> {
             result?;
         }
         _ => {
-            return Err(io::Error::other(
-                "Use install or check. Launch without arguments for the GUI build.",
-            ));
+            return Err(io::Error::other("Usage: quartz-install install | check"));
         }
     }
     println!("{}", dir.display());

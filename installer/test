@@ -8,6 +8,9 @@ bin="$HOME/.local/lib/quartz"
 target/proof/quartz-install install
 target/proof/quartz-setup check
 test -x "$bin/gpu"
+test -x "$bin/with-gpu"
+test -f "$bin/folder.gem"
+target/proof/quartz-install check
 if target/proof/quartz-install install; then exit 1; fi
 "$bin/runner" compositions/document.plan target/proof/document.gem README.md >"$HOME/read"
 test -s "$HOME/read"

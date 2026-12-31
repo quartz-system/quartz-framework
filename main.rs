@@ -3,6 +3,7 @@ mod files;
 mod gem;
 mod media;
 mod profile;
+mod udp;
 mod volume;
 mod worker;
 
@@ -157,12 +158,14 @@ fn cpu_ms(pid: u32) -> Option<u64> {
 }
 
 struct Worker {
+    udp: [udp::Endpoint; libquartz::MAX_BINDINGS],
     heap: std::fs::File,
     committed: usize,
     child: std::process::Child,
     socket: UnixStream,
     start: std::time::Instant,
     frame: std::time::Instant,
+    input_at: Option<std::time::Instant>,
     read_bytes: usize,
     bytes: [u8; 12 + BLOCK],
     used: usize,
@@ -198,12 +201,14 @@ impl Worker {
             .stdout(Stdio::from(OwnedFd::from(peer)))
             .spawn()?;
         let mut w = Self {
+            udp: Default::default(),
             heap,
             committed: 0,
             child,
             socket,
             start: std::time::Instant::now(),
             frame: std::time::Instant::now(),
+            input_at: None,
             read_bytes: 0,
             bytes: [0; 12 + BLOCK],
             used: 0,
@@ -261,6 +266,26 @@ impl Worker {
     }
 }
 
+fn wait_gpu(flag: &std::sync::atomic::AtomicU32) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    // Most calls finish in microseconds. Slow swaps and shader builds can sleep.
+    for _ in 0..1024 {
+        if flag.load(Acquire) == 0 {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 5 {
+        match flag.load(Acquire) {
+            0 => return true,
+            1..=7 => std::thread::sleep(std::time::Duration::from_micros(50)),
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn graphics_queue() -> Option<composition::gpu::Queue> {
     use std::os::fd::AsRawFd;
     let file = std::fs::OpenOptions::new()
@@ -268,19 +293,41 @@ fn graphics_queue() -> Option<composition::gpu::Queue> {
         .write(true)
         .open(std::env::var_os("QUARTZ_DISPLAY_QUEUE")?)
         .ok()?;
-    let size = composition::gpu::SIZE;
+    let hosted = std::env::var("QUARTZ_HOST_GL").as_deref() == Ok("1");
+    let size = if hosted {
+        264 << 20
+    } else {
+        composition::gpu::SIZE
+    };
     if file.metadata().ok()?.len() != size as u64 {
         return None;
     }
     unsafe {
         let p = mmap(0, size, 3, 1, file.as_raw_fd(), 0);
-        (p > 0).then(|| composition::gpu::Queue::new(p as *mut u8))
+        (p > 0).then(|| {
+            if hosted {
+                composition::gpu::Queue::hosted(p as *mut u8, wait_gpu)
+            } else {
+                composition::gpu::Queue::new(p as *mut u8)
+            }
+        })
     }
 }
+const MAX_HEAP: usize = 1536 * 1024 * 1024;
 fn run(group: &mut composition::Group) {
+    let measure = std::env::var_os("QUARTZ_FRAME_STATS").is_some();
+    let heap_limit = std::env::var("QUARTZ_HEAP_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or(libquartz::HEAP_LIMIT, |m| m.clamp(1, MAX_HEAP >> 20) << 20);
+    let load_ms = std::env::var("QUARTZ_LOAD_SECONDS")
+        .ok()
+        .and_then(|s| s.parse::<u128>().ok())
+        .map(|s| s.clamp(2, 120) * 1000);
     let mut window = media::Window::default();
     let mut gpu = graphics_queue();
     let mut sound = media::Sound::default();
+    let peers = udp::peers();
     let mut processes = composition::Processes::default();
     let mut shared = None;
     let mut workers: [Option<Worker>; SLOTS] = core::array::from_fn(|i| {
@@ -305,8 +352,12 @@ fn run(group: &mut composition::Group) {
             };
             let job = group[i].as_mut().unwrap();
             // Allow one bounded loading interval per frame, even on a headless run.
-            let limit = if w.read_bytes >= 256 * 1024 {
-                10000
+            let limit = if gpu.is_some() || w.read_bytes >= 256 * 1024 {
+                load_ms.unwrap_or(if w.read_bytes >= 256 * 1024 {
+                    10000
+                } else {
+                    2000
+                })
             } else {
                 2000
             };
@@ -338,85 +389,135 @@ fn run(group: &mut composition::Group) {
                 let data = &mut w.bytes[12..12 + n as usize];
                 let scope = &mut job.scope;
                 let mode = scope.mode();
-                let answer = match op {
-                    WRITE if scope.capture(handle) => window.capture(data),
-                    READ if scope.input(handle) => window.poll(mode, data),
-                    READ => {
-                        let pixels = if scope.graphics(handle) {
-                            gpu.as_mut().and_then(|q| q.read_pixels(data))
-                        } else {
-                            None
-                        };
-                        pixels.unwrap_or_else(|| {
-                            scope.read(
+                // Growth and process requests reuse the handle field for other arguments.
+                let peer = match op {
+                    READ | WRITE | libquartz::SEAL => scope.datagram(handle),
+                    libquartz::RESOLVE if data.first() == Some(&libquartz::MATCH_PEER) => {
+                        scope.datagram(handle)
+                    }
+                    _ => None,
+                };
+                let answer = if let Some(peer) = peer {
+                    let endpoint = &mut w.udp[handle as usize - 1];
+                    match peer {
+                        composition::Datagram::Peer(addr) => endpoint.request(addr, op, data),
+                        composition::Datagram::List => endpoint.list(&peers, op, data),
+                    }
+                } else {
+                    match op {
+                        WRITE if scope.capture(handle) => window.capture(data),
+                        READ if scope.input(handle) => 'input: {
+                            let event = window.poll(mode, data);
+                            if event == 8 && data[0] == 5 {
+                                let next = [
+                                    u16::from_le_bytes([data[4], data[5]]),
+                                    u16::from_le_bytes([data[6], data[7]]),
+                                ];
+                                if !gpu
+                                    .as_mut()
+                                    .is_some_and(|q| window.resize(next, || q.resize(next)))
+                                {
+                                    break 'input 0;
+                                }
+                                scope.resize(next);
+                            }
+                            if measure && event > 0 && w.input_at.is_none() {
+                                w.input_at = Some(std::time::Instant::now());
+                            }
+                            event
+                        }
+                        READ => {
+                            let pixels = if scope.graphics(handle) {
+                                gpu.as_mut().and_then(|q| q.read_pixels(data))
+                            } else {
+                                None
+                            };
+                            pixels.unwrap_or_else(|| {
+                                scope.read(
+                                    handle,
+                                    data,
+                                    || w.start.elapsed().as_millis() as u64,
+                                    || cpu_ms(w.child.id()),
+                                )
+                            })
+                        }
+                        WRITE if data == b"QGL" && scope.graphics(handle) => {
+                            if gpu
+                                .as_mut()
+                                .is_some_and(|q| q.open_gl(|| window.drawable(mode)))
+                            {
+                                3
+                            } else {
+                                -1
+                            }
+                        }
+                        WRITE => scope
+                            .playback(
+                                gpu.is_some(),
                                 handle,
                                 data,
-                                || w.start.elapsed().as_millis() as u64,
-                                || cpu_ms(w.child.id()),
+                                |pos, b, renew| {
+                                    let ok = if pos == usize::MAX {
+                                        gpu.as_mut().is_some_and(|q| {
+                                            q.push(mode, b, |pixels| window.show(mode, 0, pixels))
+                                        })
+                                    } else {
+                                        window.show(mode, pos, b)
+                                    };
+                                    if ok && renew {
+                                        if let Some(t) = w.input_at.take() {
+                                            eprintln!("QINPUT {}", t.elapsed().as_micros());
+                                        }
+                                        w.read_bytes = 0;
+                                        w.frame = std::time::Instant::now()
+                                    }
+                                    ok
+                                },
+                                |b| sound.play(b),
                             )
-                        })
-                    }
-                    WRITE if data == b"QGL" && scope.graphics(handle) => {
-                        if gpu.as_mut().is_some_and(|q| q.open_gl()) {3} else {-1}
-                    }
-                    WRITE => scope
-                        .playback(
-                            gpu.is_some(),
-                            handle,
-                            data,
-                            |pos, b, renew| {
-                                let ok = if pos == usize::MAX {
-                                    gpu.as_mut().is_some_and(|q| {
-                                        q.push(mode, b, |pixels| window.show(mode, 0, pixels))
-                                    })
-                                } else {
-                                    window.show(mode, pos, b)
-                                };
-                                if ok && renew {
-                                    w.read_bytes = 0;
-                                    w.frame = std::time::Instant::now()
+                            .unwrap_or_else(|| scope.write(handle, data, output)),
+                        libquartz::RESOLVE if data == [libquartz::GROW] => {
+                            match composition::growth(w.committed, handle, heap_limit) {
+                                Err(e) => e,
+                                Ok(end) if w.heap.set_len(end as u64).is_ok() => {
+                                    let base = libquartz::HEAP_BASE + w.committed;
+                                    w.committed = end;
+                                    base as i32
                                 }
-                                ok
-                            },
-                            |b| sound.play(b),
-                        )
-                        .unwrap_or_else(|| scope.write(handle, data, output)),
-                    libquartz::RESOLVE if data == [libquartz::GROW] => {
-                        match composition::growth(w.committed, handle) {
-                            Err(e) => e,
-                            Ok(end) if w.heap.set_len(end as u64).is_ok() => {
-                                let base = libquartz::HEAP_BASE + w.committed;
-                                w.committed = end;
-                                base as i32
+                                _ => libquartz::FULL,
                             }
-                            _ => libquartz::FULL,
                         }
+                        libquartz::SEAL if n == 0 => scope.seal(handle),
+                        libquartz::RESOLVE
+                            if matches!(
+                                data.first(),
+                                Some(&libquartz::SPAWN | &libquartz::WAIT | &libquartz::TERMINATE)
+                            ) =>
+                        {
+                            processes.request(group, i, handle, data, |slot, job| {
+                                workers[slot] =
+                                    job.and_then(|job| Worker::start(job, &mut shared).ok());
+                                job.is_none() || workers[slot].is_some()
+                            })
+                        }
+                        libquartz::RESOLVE => scope.resolve(handle, data),
+                        _ => INVALID,
                     }
-                    libquartz::SEAL if n == 0 => scope.seal(handle),
-                    libquartz::RESOLVE
-                        if matches!(
-                            data.first(),
-                            Some(&libquartz::SPAWN | &libquartz::WAIT | &libquartz::TERMINATE)
-                        ) =>
-                    {
-                        processes.request(group, i, handle, data, |slot, job| {
-                            workers[slot] =
-                                job.and_then(|job| Worker::start(job, &mut shared).ok());
-                            job.is_none() || workers[slot].is_some()
-                        })
-                    }
-                    libquartz::RESOLVE => scope.resolve(handle, data),
-                    _ => INVALID,
                 };
                 if op == READ && answer > 0 {
                     w.read_bytes += answer as usize;
                 }
                 if answer != libquartz::AGAIN {
                     progress = true;
-                    if w.socket.write_all(&answer.to_le_bytes()).is_err()
-                        || (op == READ
-                            && answer > 0
-                            && w.socket.write_all(&data[..answer as usize]).is_err())
+                    // The payload already follows the last four header bytes.
+                    let payload = if op == READ && answer > 0 {
+                        answer as usize
+                    } else {
+                        0
+                    };
+                    w.bytes[8..12].copy_from_slice(&answer.to_le_bytes());
+                    if payload > n as usize
+                        || w.socket.write_all(&w.bytes[8..12 + payload]).is_err()
                     {
                         group[i].as_mut().unwrap().finish(Outcome::HostFailure);
                         continue;

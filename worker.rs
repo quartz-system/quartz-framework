@@ -137,7 +137,7 @@ pub fn start() -> ! {
         assert_eq!(
             mmap(
                 libquartz::HEAP_BASE,
-                libquartz::HEAP_LIMIT,
+                super::MAX_HEAP,
                 3,
                 SHARED_NOREPLACE,
                 0,

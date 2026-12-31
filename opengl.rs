@@ -75,6 +75,27 @@ impl Provider {
                     }
                     return 0;
                 }
+                238 => {
+                    // Bounded sequence of ordinary commands. Never nest batches.
+                    if n % 4 != 0 {
+                        return !0;
+                    }
+                    let mut batch = &rest[..n as usize / 4];
+                    while !batch.is_empty() {
+                        if batch.len() < 4 || !batchable(batch[0]) {
+                            return !0;
+                        }
+                        let size = 4 + (batch[3] as usize).div_ceil(4);
+                        let Some((cmd, tail)) = batch.split_at_checked(size) else {
+                            return !0;
+                        };
+                        if self.call(cmd) != 0 {
+                            return !0;
+                        }
+                        batch = tail;
+                    }
+                    return 0;
+                }
                 160..=171 => return object(op, a),
                 180..=185 => return query(op, a),
                 200..=229 => return vector(op, a, data),
@@ -192,4 +213,20 @@ fn transfer_byte_bounds() {
     );
     assert_eq!(pixel_bytes(4096, 4096, 2, 0x1908, 0x1401, 4), None);
     assert_eq!(pixel_bytes(1, 1, 1, 0x1908, 0x1401, 3), None);
+}
+
+#[test]
+fn batch_bounds() {
+    let mut provider = Provider::default();
+    assert_eq!(provider.call(&[238, 0, 0, 0]), 0);
+    assert_eq!(provider.call(&[238, 0, 0, 16, 30, 0, 0, 0]), 0);
+    // Reject recursion, queries, incomplete headers and truncated bodies.
+    for packet in [
+        [238, 0, 0, 16, 238, 0, 0, 0],
+        [238, 0, 0, 16, 13, 0, 0, 0],
+        [238, 0, 0, 12, 64, 0, 0, 0],
+        [238, 0, 0, 16, 64, 0, 0, 8],
+    ] {
+        assert_eq!(provider.call(&packet), !0);
+    }
 }

@@ -23,6 +23,54 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 struct Headers(Vec<u8>);
+
+// The launcher supplies the helper. A guest can only request a single leaf name.
+// Cache failures too, so repeated opens cannot trigger unlimited network requests.
+struct Imports {
+    helper: std::ffi::OsString,
+    entries: [std::sync::OnceLock<(String, Option<Vec<u8>>)>; 4],
+}
+impl Imports {
+    fn fetch(&self, name: &str) -> Option<Vec<u8>> {
+        use std::process::{Command, Stdio};
+        const LIMIT: u64 = 64 << 20;
+        let mut child = Command::new("/usr/bin/timeout")
+            .args(["-k", "1", "30"])
+            .arg(&self.helper)
+            .arg(name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut data = Vec::new();
+        let result = child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut data);
+        if !child.wait().ok()?.success() || result.ok()? as u64 > LIMIT {
+            return None;
+        }
+        Some(data)
+    }
+}
+impl composition::cache::Imports for Imports {
+    fn get(&self, name: &str) -> Option<&[u8]> {
+        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return None;
+        }
+        for slot in &self.entries {
+            let (key, bytes) = slot.get_or_init(|| {
+                let bytes = self.fetch(name);
+                (name.to_owned(), bytes)
+            });
+            if key == name {
+                return bytes.as_deref();
+            }
+        }
+        None
+    }
+}
 impl composition::scan::Headers for Headers {
     fn space(&mut self, len: usize) -> Option<&mut [u8]> {
         self.0.try_reserve(len.checked_sub(self.0.len())?).ok()?;
@@ -76,7 +124,16 @@ impl Volume {
         };
         let mut headers = Headers(Vec::new());
         composition::scan::tree(range.len(), &mut headers, read).ok_or_else(invalid)?;
+        let imports = std::env::var_os("QUARTZ_IMPORT_HELPER")
+            .filter(|p| Path::new(p).is_absolute())
+            .map(|helper| Imports {
+                helper,
+                entries: Default::default(),
+            });
         let assets = composition::cache::Assets {
+            imports: imports
+                .as_ref()
+                .map(|i| i as &dyn composition::cache::Imports),
             headers: &headers.0,
             read: &read,
         };

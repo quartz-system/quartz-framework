@@ -3,11 +3,14 @@
 set -eu
 size=$1; shift
 root=$(cd "$(dirname "$0")" && pwd)
-device=$root/../quartz/target/proof/gpu
+device=$root/gpu
 dir=$(mktemp -d)
 export QUARTZ_DISPLAY_QUEUE=$dir/display
-if [[ ! -x $device || $root/gpu.rs -nt $device || $root/transfer.rs -nt $device || $root/opengl.rs -nt $device || $root/../quartz/userspace/graphics/scalars.rs -nt $device ]]; then
-    rustc --edition 2024 -O "$root/gpu.rs" -o "$device"
+if [[ -f $root/gpu.rs ]]; then
+    device=$root/../quartz/target/proof/gpu
+    if [[ ! -x $device || $root/gpu.rs -nt $device || $root/transfer.rs -nt $device || $root/opengl.rs -nt $device || $root/../quartz/userspace/graphics/scalars.rs -nt $device ]]; then
+        rustc --edition 2024 -O "$root/gpu.rs" -o "$device"
+    fi
 fi
 "$device" "$QUARTZ_DISPLAY_QUEUE" "$size" &
 pid=$!

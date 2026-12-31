@@ -12,6 +12,10 @@ unsafe extern "C" {
     fn eglInitialize(d: P, a: *mut i32, b: *mut i32) -> u32;
     fn eglBindAPI(api: u32) -> u32;
     fn eglChooseConfig(d: P, attrs: *const i32, c: *mut P, n: i32, count: *mut i32) -> u32;
+    fn eglCreateWindowSurface(d: P, c: P, w: usize, attrs: *const i32) -> P;
+    fn eglSwapInterval(d: P, interval: i32) -> i32;
+    fn eglSwapBuffers(d: P, s: P) -> i32;
+    fn eglDestroySurface(d: P, s: P) -> i32;
     fn eglCreatePbufferSurface(d: P, c: P, attrs: *const i32) -> P;
     fn eglCreateContext(d: P, c: P, share: P, attrs: *const i32) -> P;
     fn eglMakeCurrent(d: P, draw: P, read: P, ctx: P) -> u32;
@@ -81,19 +85,44 @@ unsafe extern "C" {
     );
     fn glReadPixels(x: i32, y: i32, w: i32, h: i32, f: u32, t: u32, p: *mut u32);
 }
-fn init(w: i32, h: i32) {
+fn init(w: i32, h: i32) -> (P, P, P, P, bool) {
     unsafe {
-        let d = eglGetPlatformDisplay(0x31dd, std::ptr::null_mut(), null());
+        let mut x11 = std::env::var("QUARTZ_HOST_GL").as_deref() == Ok("1")
+            && std::env::var_os("DISPLAY").is_some()
+            && std::env::var_os("QUARTZ_GL_COPY").is_none();
+        let mut d = std::ptr::null_mut();
+        if x11 {
+            d = eglGetPlatformDisplay(0x31d5, std::ptr::null_mut(), null());
+            x11 = !d.is_null() && eglInitialize(d, std::ptr::null_mut(), std::ptr::null_mut()) != 0;
+        }
+        if !x11 {
+            d = eglGetPlatformDisplay(0x31dd, std::ptr::null_mut(), null());
+            assert_ne!(
+                eglInitialize(d, std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
+        }
         let mut c = std::ptr::null_mut();
         let mut n = 0;
-        assert_ne!(
-            eglInitialize(d, std::ptr::null_mut(), std::ptr::null_mut()),
-            0
-        );
         assert_ne!(eglBindAPI(0x30a2), 0);
         let attrs = [
-            0x3033, 1, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026,
-            8, 0x3038,
+            0x3033,
+            if x11 { 5 } else { 1 },
+            0x3040,
+            8,
+            0x3024,
+            8,
+            0x3023,
+            8,
+            0x3022,
+            8,
+            0x3021,
+            8,
+            0x3025,
+            24,
+            0x3026,
+            8,
+            0x3038,
         ];
         assert_ne!(eglChooseConfig(d, attrs.as_ptr(), &mut c, 1, &mut n), 0);
         assert_eq!(n, 1);
@@ -112,6 +141,7 @@ fn init(w: i32, h: i32) {
             !name.contains("llvmpipe") && !name.contains("softpipe"),
             "use software mode"
         );
+        (d, c, ctx, s, x11)
     }
 }
 // Only driver-owned source reaches the host compiler.
@@ -397,50 +427,99 @@ mod opengl;
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let (w, h) = args[2].split_once('x').unwrap();
-    let (w, h) = (w.parse::<i32>().unwrap(), h.parse::<i32>().unwrap());
-    assert!((320..=1920).contains(&w) && (200..=1080).contains(&h));
-    init(w, h);
+    let (mut w, mut h) = (w.parse::<i32>().unwrap(), h.parse::<i32>().unwrap());
+    let hosted = std::env::var("QUARTZ_HOST_GL").as_deref() == Ok("1");
+    let size = if hosted { 264 << 20 } else { 16 << 20 };
+    assert!(
+        (320..=8192).contains(&w) && (200..=8192).contains(&h) && (hosted || w * h <= 2048 * 1024)
+    );
+    let (display, config, ctx, mut surface, x11) = init(w, h);
+    let mut swap = false;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(&args[1])
         .unwrap();
-    file.set_len(16 << 20).unwrap();
+    file.set_len(size as u64).unwrap();
     let mut decoder = Decoder::default();
-    let mut pixels = vec![0u32; (w * h) as usize];
+    let mut pixels = Vec::new();
     let mut provider = opengl::Provider::default();
+    let measure = std::env::var_os("QUARTZ_FRAME_STATS").is_some();
+    let mut previous = std::time::Instant::now();
+    let mut calls = 0u64;
     let mut count = 0;
     let mut direct = false;
     unsafe {
-        let addr = mmap(0, 16 << 20, 3, 1, file.as_raw_fd(), 0);
+        let addr = mmap(0, size, 3, 1, file.as_raw_fd(), 0);
         assert!(addr > 0);
         let base = addr as *mut u8;
         let flag = &*base.cast::<AtomicU32>();
         if std::env::var("QUARTZ_HOST_GL").as_deref() == Ok("1") {
+            base.add(16).write_volatile(x11 as u8);
             base.add(8)
                 .cast::<u32>()
                 .write_volatile(u32::from_le_bytes(*b"QGL1"));
             eprintln!("Quartz host OpenGL provider available");
         }
         std::fs::write(format!("{}.ready", args[1]), "").unwrap();
-        let mut last=std::time::Instant::now();
+        let mut last = std::time::Instant::now();
         loop {
             let op = flag.load(Ordering::Acquire);
             if op == 0 {
-                if direct && last.elapsed().as_micros()<150{
+                if direct && last.elapsed().as_micros() < 150 {
                     std::thread::yield_now();
-                }else{
+                } else {
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 }
+                continue;
+            }
+            if x11 && op == 7 && !swap {
+                let window = base.add(12).cast::<u32>().read_volatile();
+                let next = eglCreateWindowSurface(display, config, window as usize, null());
+                if !next.is_null() && eglMakeCurrent(display, next, next, ctx) != 0 {
+                    eglDestroySurface(display, surface);
+                    surface = next;
+                    // Avoid waiting for compositor callbacks on hidden windows.
+                    eglSwapInterval(display, 0);
+                    swap = true;
+                    base.add(16).write_volatile(2);
+                    eprintln!("Quartz GL direct EGL presentation");
+                } else {
+                    if !next.is_null() {
+                        eglDestroySurface(display, next);
+                    }
+                    eprintln!("Quartz GL using image fallback");
+                }
+                flag.store(0, Ordering::Release);
+                continue;
+            }
+            if hosted && op == 6 {
+                let mode = base.add(12).cast::<u32>().read_volatile();
+                w = (mode & 65535) as i32;
+                h = (mode >> 16) as i32;
+                assert!((320..=8192).contains(&w) && (200..=8192).contains(&h));
+                if !swap {
+                    let next = eglCreatePbufferSurface(
+                        display,
+                        config,
+                        [0x3057, w, 0x3056, h, 0x3038].as_ptr(),
+                    );
+                    assert!(!next.is_null() && eglMakeCurrent(display, next, next, ctx) != 0);
+                    eglDestroySurface(display, surface);
+                    surface = next;
+                }
+                eprintln!("Quartz GL resized to {w}x{h}");
+                flag.store(0, Ordering::Release);
                 continue;
             }
             let n = base.add(4).cast::<u32>().read_volatile() as usize;
             assert!(n <= (8 << 20) - 4096 && n % 4 == 0);
             let words = std::slice::from_raw_parts(base.add(4096).cast::<u32>(), n / 4).to_vec();
             if op == 5 {
+                calls += 1;
                 direct = true;
-                last=std::time::Instant::now();
+                last = std::time::Instant::now();
                 let dst = base.add(8 << 20);
                 if words.first() == Some(&33) {
                     let block = std::slice::from_raw_parts_mut(dst, 4096);
@@ -461,40 +540,58 @@ fn main() {
             decoder.decode(&words);
             if matches!(op, 2..=4) {
                 assert!(!decoder.drawing && decoder.left == 0);
-                let (format, ty) = if op == 4 {
-                    (0x84f9, 0x84fa)
-                } else {
-                    (0x80e1, 0x1401)
-                };
-                // Presentation uses tightly packed rows even if the app changed PACK_ALIGNMENT.
-                let pack = if direct { provider.before_read() } else { 4 };
-                glReadPixels(0, 0, w, h, format, ty, pixels.as_mut_ptr());
-                if pack != 4 {
-                    provider.after_read(pack)
-                }
-                let error = glGetError();
-                if error != 0 {
-                    panic!("GL error {error:x}")
-                }
-                if op == 2
-                    && let Some(t) = &decoder.gamma
-                {
-                    for p in &mut pixels {
-                        let [b, g, r, _] = p.to_le_bytes();
-                        *p = ((t[r as usize] & 255) << 16)
-                            | (t[g as usize] & 0xff00)
-                            | (t[b as usize] >> 16 & 255);
+                let check = op == 2 && matches!(count + 1, 1 | 10 | 60);
+                if op != 2 || !swap || check {
+                    // Diagnostics only need a narrow strip across the middle.
+                    let (y, rows) = if swap && op == 2 { (h / 2, 1) } else { (0, h) };
+                    pixels.resize((w * rows) as usize, 0u32);
+                    let (format, ty) = if op == 4 {
+                        (0x84f9, 0x84fa)
+                    } else {
+                        (0x80e1, 0x1401)
+                    };
+                    // Presentation uses tightly packed rows even if the app changed PACK_ALIGNMENT.
+                    let pack = if direct { provider.before_read() } else { 4 };
+                    glReadPixels(0, y, w, rows, format, ty, pixels.as_mut_ptr());
+                    if pack != 4 {
+                        provider.after_read(pack)
+                    }
+                    let error = glGetError();
+                    if error != 0 {
+                        panic!("GL error {error:x}")
+                    }
+                    if op == 2
+                        && let Some(t) = &decoder.gamma
+                    {
+                        for p in &mut pixels {
+                            let [b, g, r, _] = p.to_le_bytes();
+                            *p = ((t[r as usize] & 255) << 16)
+                                | (t[g as usize] & 0xff00)
+                                | (t[b as usize] >> 16 & 255);
+                        }
+                    }
+                    if !swap || op != 2 {
+                        let mut dst = base.add(8 << 20).cast::<u32>();
+                        for row in pixels.chunks(w as usize).rev() {
+                            std::ptr::copy_nonoverlapping(row.as_ptr(), dst, row.len());
+                            dst = dst.add(row.len());
+                        }
                     }
                 }
-                let mut dst = base.add(8 << 20).cast::<u32>();
-                for row in pixels.chunks(w as usize).rev() {
-                    std::ptr::copy_nonoverlapping(row.as_ptr(), dst, row.len());
-                    dst = dst.add(row.len());
-                }
                 if op == 2 {
+                    if swap {
+                        assert_ne!(eglSwapBuffers(display, surface), 0);
+                    }
                     count += 1;
+                    if measure {
+                        let now = std::time::Instant::now();
+                        let us = now.duration_since(previous).as_micros();
+                        eprintln!("QFRAME {count} {us} {calls}");
+                        previous = now;
+                        calls = 0;
+                    }
                 }
-                if op == 2 && (matches!(count, 1 | 10 | 60) || count % 1000 == 0) {
+                if check {
                     let varied = pixels.iter().any(|p| (p ^ pixels[0]) & 0xffffff != 0);
                     eprintln!("Quartz GL frame {count} varied={varied}")
                 }

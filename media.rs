@@ -115,6 +115,7 @@ api!(X,c"libX11.so.6",
     XCreateImage(Ptr,Ptr,u32,i32,i32,Ptr,u32,u32,i32,i32)->Ptr;
     XPutImage(Ptr,usize,Ptr,Ptr,i32,i32,i32,i32,u32,u32)->i32;
     XFree(Ptr)->i32;
+    XSync(Ptr,i32)->i32;
     XFlush(Ptr)->i32;
     XGrabPointer(Ptr,usize,i32,u32,i32,i32,usize,usize,usize)->i32;
     XUngrabPointer(Ptr,usize)->i32;
@@ -127,6 +128,7 @@ api!(X,c"libX11.so.6",
     XPutBackEvent(Ptr,*mut Event)->i32;
     XPending(Ptr)->i32;
     XNextEvent(Ptr,*mut Event)->i32;
+    XSendEvent(Ptr,usize,i32,i64,*mut Event)->i32;
     XInternAtom(Ptr,*const c_char,i32)->usize;
     XSetWMProtocols(Ptr,usize,*mut usize,i32)->i32;
 );
@@ -148,6 +150,27 @@ struct Event {
     state: u32,
     code: u32,
     rest: [usize; 16],
+}
+unsafe fn image(api: &X, d: Ptr, mode: [u16; 2]) -> (Vec<u8>, Ptr) {
+    unsafe {
+        let s = (api.XDefaultScreen)(d);
+        let [width, height] = mode.map(u32::from);
+        let mut pixels = vec![0; (4 * width * height) as usize];
+        let image = (api.XCreateImage)(
+            d,
+            (api.XDefaultVisual)(d, s),
+            24,
+            2,
+            0,
+            pixels.as_mut_ptr().cast(),
+            width,
+            height,
+            32,
+            (width * 4) as i32,
+        );
+
+        (pixels, image)
+    }
 }
 struct Surface {
     api: X,
@@ -201,7 +224,9 @@ impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
             // The Vec owns the image data.
-            (self.api.XFree)(self.image);
+            if !self.image.is_null() {
+                (self.api.XFree)(self.image);
+            }
             (self.api.XCloseDisplay)(self.d);
         }
     }
@@ -223,23 +248,6 @@ impl Window {
                     return None;
                 }
                 let [width, height] = mode.map(u32::from);
-                let mut pixels = vec![0; (4 * width * height) as usize];
-                let image = (api.XCreateImage)(
-                    d,
-                    (api.XDefaultVisual)(d, s),
-                    24,
-                    2,
-                    0,
-                    pixels.as_mut_ptr().cast(),
-                    width,
-                    height,
-                    32,
-                    (width * 4) as i32,
-                );
-                if image.is_null() {
-                    (api.XCloseDisplay)(d);
-                    return None;
-                }
                 let w = (api.XCreateSimpleWindow)(
                     d,
                     (api.XDefaultRootWindow)(d),
@@ -255,15 +263,18 @@ impl Window {
                 let mut close = (api.XInternAtom)(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
                 (api.XSetWMProtocols)(d, w, &mut close, 1);
                 (api.XStoreName)(d, w, c"quartz".as_ptr());
-                (api.XSelectInput)(d, w, 1 | 2 | 4 | 8 | 64 | 32 | (1 << 21));
+                (api.XSelectInput)(d, w, 1 | 2 | 4 | 8 | 64 | 32 | (1 << 17) | (1 << 21));
                 (api.XMapWindow)(d, w);
+                if std::env::var_os("QUARTZ_FRAME_STATS").is_some() {
+                    eprintln!("Quartz X11 window {w}");
+                }
                 self.0 = Some(Surface {
                     api,
                     d,
                     w,
                     gc,
-                    image,
-                    pixels,
+                    image: null_mut(),
+                    pixels: Vec::new(),
                     last: None,
                     buttons: 0,
                     close,
@@ -275,6 +286,13 @@ impl Window {
             }
         }
         self.0.as_mut()
+    }
+    pub fn drawable(&mut self, mode: [u16; 2]) -> Option<u32> {
+        let s = self.open(mode)?;
+        unsafe {
+            (s.api.XSync)(s.d, 0);
+        }
+        Some(s.w as u32)
     }
     pub fn capture(&mut self, b: &[u8]) -> i32 {
         let Some(s) = self.0.as_mut() else { return -1 };
@@ -311,10 +329,38 @@ impl Window {
         s.recenter();
         1
     }
+    pub fn resize(&mut self, mode: [u16; 2], apply: impl FnOnce() -> bool) -> bool {
+        let Some(s) = self.0.as_mut() else {
+            return false;
+        };
+        if !apply() {
+            return false;
+        }
+        if !s.image.is_null() {
+            unsafe {
+                (s.api.XFree)(s.image);
+            }
+            s.image = null_mut();
+            s.pixels.clear();
+        }
+        s.center = (mode[0] as i32 / 2, mode[1] as i32 / 2);
+        s.last = None;
+        s.warping = false;
+        if s.captured {
+            s.recenter()
+        }
+        true
+    }
     pub fn show(&mut self, mode: [u16; 2], pos: usize, b: &[u8]) -> bool {
         let Some(s) = self.open(mode) else {
             return false;
         };
+        if s.image.is_null() {
+            (s.pixels, s.image) = unsafe { image(&s.api, s.d, mode) };
+            if s.image.is_null() {
+                return false;
+            }
+        }
         let end = pos + b.len();
         s.pixels[pos..end].copy_from_slice(b);
         if end == s.pixels.len() {
@@ -359,6 +405,47 @@ impl Window {
                 (s.api.XNextEvent)(s.d, &mut e);
             }
             match e.kind {
+                22 => {
+                    unsafe { while (s.api.XCheckTypedWindowEvent)(s.d, s.w, 22, &mut e) != 0 {} }
+                    // XConfigureEvent width and height overlap XKeyEvent.time on x86_64.
+                    let w = (e.time as u32).clamp(320, 8192) as u16;
+                    let h = ((e.time >> 32) as u32).clamp(200, 8192) as u16;
+                    if [w, h] == mode {
+                        continue;
+                    }
+                    b[..4].copy_from_slice(&[5, 0, 0, 0]);
+                    b[4..6].copy_from_slice(&w.to_le_bytes());
+                    b[6..8].copy_from_slice(&h.to_le_bytes());
+                    return 8;
+                }
+                2 | 3 if e.code == 36 && e.state & 8 != 0 => {
+                    // Alt+Enter. Ask the window manager and let ConfigureNotify resize the surface.
+                    if e.kind == 2 {
+                        unsafe {
+                            let atom = s.api.XInternAtom;
+                            // XClientMessageEvent overlays message_type, format and data on XKeyEvent.
+                            let mut request = Event {
+                                kind: 33,
+                                display: s.d,
+                                window: s.w,
+                                root: atom(s.d, c"_NET_WM_STATE".as_ptr(), 0),
+                                sub: 32,
+                                time: 2, // toggle
+                                x: atom(s.d, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0) as i32,
+                                state: 1,
+                                ..Event::default()
+                            };
+                            (s.api.XSendEvent)(
+                                s.d,
+                                (s.api.XDefaultRootWindow)(s.d),
+                                0,
+                                (1 << 19) | (1 << 20),
+                                &mut request,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 2 | 3 => {
                     let key = match e.code {
                         9..=96 => (e.code - 8) as u8,
