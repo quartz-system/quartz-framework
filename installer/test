@@ -3,6 +3,8 @@ set -eu
 cd "$(dirname "$0")/../../quartz"
 HOME=$(mktemp -d)
 export HOME
+export XDG_DATA_HOME="$HOME/.local/share"
+export QUARTZ_NO_SYSTEMD=1
 trap 'rm -rf -- "$HOME"' EXIT
 bin="$HOME/.local/lib/quartz"
 target/proof/quartz-install install
@@ -17,3 +19,36 @@ if target/proof/quartz-install install; then exit 1; fi
 "$bin/runner" compositions/document.plan target/proof/document.gem README.md >"$HOME/read"
 test -s "$HOME/read"
 echo 'PASS install, GUI binary verification, overwrite refusal and installed runner'
+desktop-file-validate "$XDG_DATA_HOME/applications/org.quartz-os.gem.desktop"
+mkdir "$HOME/app" "$HOME/Applications"
+cp target/proof/document.gem "$HOME/app/main"
+cp "$bin/xonotic/icon.png" "$HOME/app/icon.png"
+printf 'quartz-reader\nQuartz Reader\n' >"$HOME/app/desktop"
+file="$HOME/Applications/Not the ID.gem"
+"$bin/runner" gem pack "$HOME/app" "$file"
+tar cf "$HOME/Applications/ruby.gem" -C "$HOME/app" desktop
+test "$(gio info -a standard::content-type "$file" | awk '/standard::content-type:/ {print $2}')" = application/x-quartz-gem
+test "$(gio info -a standard::content-type "$HOME/Applications/ruby.gem" | awk '/standard::content-type:/ {print $2}')" = application/x-tar
+"$bin/gem" sync
+"$bin/gem" thumbnail "$file" "$HOME/icon.png"
+cmp "$HOME/icon.png" "$HOME/app/icon.png"
+"$HOME/.local/bin/quartz-reader" | grep 'no document'
+desktop-file-validate "$XDG_DATA_HOME/applications/org.quartz-os.quartz-reader.desktop"
+mv "$file" "$HOME/Moved.gem"
+"$bin/gem" sync
+test ! -L "$HOME/.local/bin/quartz-reader"
+test ! -e "$XDG_DATA_HOME/icons/hicolor/256x256/apps/org.quartz-os.quartz-reader.png"
+printf '../bad\nForged\nExec=bad\n' >"$HOME/app/desktop"
+"$bin/runner" gem pack "$HOME/app" "$file"
+if "$bin/gem" info "$file"; then exit 1; fi
+echo 'PASS renamed gem, embedded icon, console launch, Ruby archive, removal and malformed metadata'
+target/proof/quartz-install uninstall
+test ! -e "$XDG_DATA_HOME/applications/org.quartz-os.gem.desktop"
+test ! -e "$XDG_DATA_HOME/thumbnailers/org.quartz-os.gem.thumbnailer"
+mkdir "$HOME/ruby"
+ln -s /usr/bin/true "$HOME/ruby/gem"
+PATH="$HOME/ruby:$PATH" target/proof/quartz-install install
+test ! -L "$HOME/.local/bin/gem"
+test -x "$HOME/.local/bin/quartz-gem"
+target/proof/quartz-install uninstall
+echo 'PASS desktop registration, removal and Ruby command coexistence'

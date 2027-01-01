@@ -1,0 +1,67 @@
+#!/bin/bash
+# Exercise the installed CLI with an isolated signing identity and tiny real gems.
+set -euo pipefail
+cd "$(dirname "$0")/../../quartz"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export HOME=$tmp XDG_DATA_HOME=$tmp/.local/share GNUPGHOME=$tmp/key QUARTZ_NO_SYSTEMD=1
+mkdir -m700 "$GNUPGHOME"
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key test@invalid.local ed25519 sign 0
+target/proof/quartz-install stage "$tmp/lib"
+cli=$tmp/lib/gem
+gpg --export >"$tmp/lib/release.gpg"
+export QUARTZ_DEPOT=$tmp/repo
+dir=$tmp/src
+mkdir -p "$dir/assets" "$QUARTZ_DEPOT"
+cp target/proof/document.gem "$dir/main"
+printf 'xonotic\nXonotic\n' >"$dir/desktop"
+echo game >"$dir/assets/base.tree"
+game=$tmp/Applications/Xonotic.gem
+meta=Xonotic.inventory.gpg
+publish(){
+    target/proof/runner gem pack "$dir" "$QUARTZ_DEPOT/Xonotic.gem"
+    "$cli" inventory "$QUARTZ_DEPOT/Xonotic.gem" "$1" | gpg --batch --yes --compress-algo none --output "$QUARTZ_DEPOT/$meta" --sign
+}
+reject(){ if "$@"; then echo "unexpected success: $*" >&2;exit 1;fi; }
+echo one >"$dir/readme"
+publish 1
+cp "$QUARTZ_DEPOT/$meta" "$tmp/lib/"
+"$cli" install xonotic
+"$cli" verify xonotic
+mkdir "$dir/mods"
+echo map >"$dir/mods/arena"
+target/proof/runner gem pack "$dir" "$game"
+"$cli" status xonotic | grep 'extended attached'
+echo mine >"$dir/readme"
+target/proof/runner gem pack "$dir" "$game"
+cp "$game" "$tmp/before"
+mv "$dir/mods" "$tmp/"
+echo theirs >"$dir/readme"
+echo updated >"$dir/assets/base.tree"
+publish 2
+reject "$cli" sync xonotic
+cmp "$game" "$tmp/before"
+"$cli" sync xonotic --keep readme
+target/proof/runner gem unpack "$game" "$tmp/check"
+grep mine "$tmp/check/readme"
+grep map "$tmp/check/mods/arena"
+grep updated "$tmp/check/assets/base.tree"
+reject "$cli" verify xonotic
+"$cli" rollback xonotic
+cmp "$game" "$tmp/before"
+reject "$cli" sync xonotic
+"$cli" unpin xonotic
+(cd "$tmp" && "$cli" sync xonotic --save readme && grep mine quartz-local-0)
+"$cli" status xonotic | grep 'extended attached'
+publish 1
+reject "$cli" sync xonotic
+publish 3
+echo broken >"$QUARTZ_DEPOT/Xonotic.gem"
+reject "$cli" sync xonotic
+echo broken >"$QUARTZ_DEPOT/$meta"
+reject "$cli" sync xonotic
+"$cli" detach xonotic
+reject "$cli" sync xonotic
+"$cli" uninstall xonotic
+test ! -e "$game"
+echo PASS preview signing, merges, conflicts, rollback, replay and corruption

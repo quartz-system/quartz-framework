@@ -111,6 +111,8 @@ api!(X,c"libX11.so.6",
     XCreateSimpleWindow(Ptr,usize,i32,i32,u32,u32,u32,usize,usize)->usize;
     XStoreName(Ptr,usize,*const c_char)->i32;
     XSelectInput(Ptr,usize,i64)->i32;
+    XkbSetDetectableAutoRepeat(Ptr,i32,*mut i32)->i32;
+    XDefineCursor(Ptr,usize,usize)->i32;
     XMapWindow(Ptr,usize)->i32;
     XCreateImage(Ptr,Ptr,u32,i32,i32,Ptr,u32,u32,i32,i32)->Ptr;
     XPutImage(Ptr,usize,Ptr,Ptr,i32,i32,i32,i32,u32,u32)->i32;
@@ -185,7 +187,7 @@ struct Surface {
     cursor: usize,
     captured: bool,
     center: (i32, i32),
-    warping: bool,
+    menu: Option<(i32, i32)>,
 }
 impl Surface {
     fn release(&mut self) {
@@ -195,28 +197,15 @@ impl Surface {
                 (self.api.XFlush)(self.d);
             }
             self.captured = false;
-            self.warping = false;
-            self.last = None;
+            self.last = self.menu;
             self.buttons = 0;
         }
     }
-    fn recenter(&mut self) {
-        if !self.warping {
-            unsafe {
-                (self.api.XWarpPointer)(
-                    self.d,
-                    0,
-                    self.w,
-                    0,
-                    0,
-                    0,
-                    0,
-                    self.center.0,
-                    self.center.1,
-                );
-                (self.api.XFlush)(self.d);
-            }
-            self.warping = true;
+    fn recenter(&self) {
+        // A compositor can coalesce the synthetic center event. Never wait for it.
+        unsafe {
+            (self.api.XWarpPointer)(self.d, 0, self.w, 0, 0, 0, 0, self.center.0, self.center.1);
+            (self.api.XFlush)(self.d);
         }
     }
 }
@@ -262,8 +251,22 @@ impl Window {
                 let gc = (api.XDefaultGC)(d, s);
                 let mut close = (api.XInternAtom)(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
                 (api.XSetWMProtocols)(d, w, &mut close, 1);
-                (api.XStoreName)(d, w, c"quartz".as_ptr());
+                let title = std::env::var("QUARTZ_APP_TITLE").ok().and_then(|s| std::ffi::CString::new(s).ok());
+                (api.XStoreName)(d, w, title.as_deref().unwrap_or(c"quartz").as_ptr());
                 (api.XSelectInput)(d, w, 1 | 2 | 4 | 8 | 64 | 32 | (1 << 17) | (1 << 21));
+                // Keep repeat presses for text entry without synthesizing key releases.
+                (api.XkbSetDetectableAutoRepeat)(d, 1, null_mut());
+                let mask = (api.XCreateBitmapFromData)(d, w, [0].as_ptr(), 1, 1);
+                let mut black = [0usize; 2];
+                let color = black.as_mut_ptr().cast();
+                let cursor = (api.XCreatePixmapCursor)(d, mask, mask, color, color, 0, 0);
+                (api.XFreePixmap)(d, mask);
+                // A client can draw its own pointer even in an uncaptured menu.
+                let center = (width as i32 / 2, height as i32 / 2);
+                let menu = std::env::var_os("QUARTZ_APP_CURSOR").map(|_| center);
+                if menu.is_some() {
+                    (api.XDefineCursor)(d, w, cursor);
+                }
                 (api.XMapWindow)(d, w);
                 if std::env::var_os("QUARTZ_FRAME_STATS").is_some() {
                     eprintln!("Quartz X11 window {w}");
@@ -275,13 +278,13 @@ impl Window {
                     gc,
                     image: null_mut(),
                     pixels: Vec::new(),
-                    last: None,
+                    last: menu,
                     buttons: 0,
                     close,
-                    cursor: 0,
+                    cursor,
                     captured: false,
-                    warping: false,
-                    center: (width as i32 / 2, height as i32 / 2),
+                    menu,
+                    center,
                 });
             }
         }
@@ -313,13 +316,6 @@ impl Window {
             if focus != s.w {
                 return -1;
             }
-            if s.cursor == 0 {
-                let mask = (s.api.XCreateBitmapFromData)(s.d, s.w, [0].as_ptr(), 1, 1);
-                let mut black = [0usize; 2];
-                let color = black.as_mut_ptr().cast();
-                s.cursor = (s.api.XCreatePixmapCursor)(s.d, mask, mask, color, color, 0, 0);
-                (s.api.XFreePixmap)(s.d, mask);
-            }
             if (s.api.XGrabPointer)(s.d, s.w, 0, 4 | 8 | 64, 1, 1, s.w, s.cursor, 0) != 0 {
                 return -1;
             }
@@ -344,8 +340,7 @@ impl Window {
             s.pixels.clear();
         }
         s.center = (mode[0] as i32 / 2, mode[1] as i32 / 2);
-        s.last = None;
-        s.warping = false;
+        s.last = if s.captured { Some(s.center) } else { s.menu };
         if s.captured {
             s.recenter()
         }
@@ -474,10 +469,16 @@ impl Window {
                             s.buttons &= !bit
                         }
                     }
+                    // The application integrates menu deltas from its previous
+                    // cursor, independently of the crosshair and desktop pointer.
+                    if !s.captured && s.menu.is_some() {
+                        e.x = e.x.clamp(0, mode[0] as i32 - 1);
+                        e.y = e.y.clamp(0, mode[1] as i32 - 1);
+                        s.menu = Some((e.x, e.y));
+                    }
                     let (x, y) = s.last.replace((e.x, e.y)).unwrap_or((e.x, e.y));
                     if s.captured && e.kind == 6 {
                         if (e.x, e.y) == s.center {
-                            s.warping = false;
                             continue;
                         }
                         s.recenter();
@@ -491,7 +492,7 @@ impl Window {
                     b[..8].copy_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
                 }
                 8 => {
-                    s.last = None;
+                    s.last = if s.captured { Some(s.center) } else { s.menu };
                     continue;
                 }
                 // XClientMessageEvent.data.l[0] overlaps XKeyEvent.time on x86-64.

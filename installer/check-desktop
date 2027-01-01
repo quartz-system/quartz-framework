@@ -1,0 +1,54 @@
+#!/bin/bash
+# Run against the installed system package. Exercise desktop services in a fresh home.
+set -euo pipefail
+sample=$(realpath "$2")
+home=$(mktemp -d)
+trap 'rm -rf "$home"' EXIT
+export HOME=$home XDG_DATA_HOME=$home/.local/share XDG_CONFIG_HOME=$home/.config XDG_CACHE_HOME=$home/.cache
+export PATH="$home/.local/bin:/usr/bin:/bin"
+cd "$home"
+mkdir Applications
+cp "$sample" Renamed.gem
+tar cf ruby.gem Renamed.gem
+case "$1" in
+ kde)
+    export XDG_MENU_PREFIX=plasma- QT_QPA_PLATFORM=offscreen
+    test "$(kmimetypefinder Renamed.gem)" = application/x-quartz-gem
+    test "$(kmimetypefinder ruby.gem)" = application/x-tar
+    kioclient --noninteractive exec "file://$home/Renamed.gem" >opened ;;
+ gnome)
+    gio info -a standard::content-type Renamed.gem | grep -q 'application/x-quartz-gem'
+    gio info -a standard::content-type ruby.gem | grep -q 'application/x-tar'
+    gio open "$home/Renamed.gem" >opened ;;
+ *) exit 2 ;;
+esac
+for i in {1..30}; do grep -q 'no document' opened && break; sleep .1; done
+grep -q 'no document' opened
+mv Renamed.gem Applications/
+quartz-gem sync
+quartz-reader | grep 'no document'
+id=org.quartz-os.quartz-reader
+desktop-file-validate "$XDG_DATA_HOME/applications/$id.desktop"
+if [[ $1 == kde ]]; then
+    kbuildsycoca6 --noincremental
+    kbuildsycoca6 --menutest | grep -F "$id.desktop"
+    test -f "$(kiconfinder6 "$id")"
+else
+    python3 - <<'PY'
+import gi, pathlib
+gi.require_version('GnomeDesktop','3.0')
+from gi.repository import Gio, GnomeDesktop as G
+app = Gio.DesktopAppInfo.new("org.quartz-os.quartz-reader.desktop")
+assert app and app.get_name() == "Quartz Reader" and app.should_show()
+assert app.get_icon().get_file().query_exists()
+factory = G.DesktopThumbnailFactory.new(G.DesktopThumbnailSize.LARGE)
+uri = pathlib.Path("Applications/Renamed.gem").resolve().as_uri()
+icon = factory.generate_thumbnail(uri,"application/x-quartz-gem",None)
+assert icon.get_width() == icon.get_height() == 256
+PY
+fi
+mv Applications/Renamed.gem .
+quartz-gem sync
+test ! -L "$home/.local/bin/quartz-reader"
+test ! -e "$XDG_DATA_HOME/applications/$id.desktop"
+echo "PASS $1 recognition, open, menu, icon and removal"

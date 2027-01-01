@@ -1,0 +1,101 @@
+#!/bin/bash
+# Test repeats and cursor visibility on an isolated display only.
+set -eu
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+Xvfb -displayfd 1 -nolisten tcp -screen 0 800x600x24 >"$tmp/display" &
+pid=$!
+trap 'kill "$pid" || :; rm -rf "$tmp"' EXIT
+cat >"$tmp/check.rs" <<'RS'
+include!(concat!(env!("MEDIA_DIR"), "/input.rs"));
+unsafe extern "C" {
+    fn XTestFakeMotionEvent(d: Ptr, screen: i32, x: i32, y: i32, delay: usize) -> i32;
+    fn XSetInputFocus(d: Ptr, w: usize, revert: i32, time: usize) -> i32;
+    fn XTestFakeKeyEvent(d: Ptr, code: u32, down: i32, delay: usize) -> i32;
+    fn XFixesQueryExtension(d: Ptr, event: *mut i32, error: *mut i32) -> i32;
+    fn XFixesGetCursorImage(d: Ptr) -> *mut Cursor;
+}
+#[repr(C)]
+struct Cursor { x: i16, y: i16, w: u16, h: u16, hot: u32, serial: usize, pixels: *const usize }
+fn main() {
+    let mut win = Window::default();
+    let mode = [640, 480];
+    let s = win.open(mode).unwrap();
+    unsafe {
+        XSetInputFocus(s.d, s.w, 1, 0);
+        XFixesQueryExtension(s.d, &mut 0, &mut 0);
+        XTestFakeKeyEvent(s.d, 25, 1, 0);
+        (s.api.XSync)(s.d, 0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1150));
+    let mut e = [0; 8];
+    let (mut down, mut up) = (0, 0);
+    while win.poll(mode, &mut e) == 8 {
+        if e[..2] == [1,17] { if e[2] == 1 { down+=1 } else { up+=1 } }
+    }
+    let s = win.0.as_ref().unwrap();
+    unsafe {
+        XTestFakeKeyEvent(s.d, 25, 0, 0);
+        (s.api.XSync)(s.d, 0);
+    }
+    let mut visible = vec![];
+    for grab in [0,1,0] {
+        assert_eq!(win.capture(&[grab]), 1);
+        let s = win.0.as_ref().unwrap();
+        unsafe {
+            let c = XFixesGetCursorImage(s.d);
+            let pixels = std::slice::from_raw_parts((*c).pixels, (*c).w as usize * (*c).h as usize);
+            visible.push(pixels.iter().any(|p| *p != 0));
+            (s.api.XFree)(c.cast());
+        }
+    }
+    println!("W presses {down}, false releases {up}, visible before/during/after grab {visible:?}");
+    assert!(down > 1 && up == 0);
+    assert_eq!(win.poll(mode,&mut e),8);
+    assert_eq!(e[..3],[1,17,0]);
+    assert_eq!(visible, [std::env::var_os("QUARTZ_APP_CURSOR").is_none(), false, std::env::var_os("QUARTZ_APP_CURSOR").is_none()]);
+    if std::env::var_os("QUARTZ_APP_CURSOR").is_none() { return; }
+    let motion=|win:&mut Window,x,y| {
+        let s=win.0.as_ref().unwrap();
+        unsafe {
+            XTestFakeMotionEvent(s.d,0,x,y,0);
+            (s.api.XSync)(s.d,0);
+        }
+        let mut delta=(0,0);
+        let mut e=[0;8];
+        while win.poll(mode,&mut e)==8 {
+            if e[0]==2 {
+                delta.0+=i16::from_le_bytes([e[4],e[5]]) as i32;
+                delta.1+=i16::from_le_bytes([e[6],e[7]]) as i32;
+            }
+        }
+        delta
+    };
+    let mut cursor=win.0.as_ref().unwrap().menu.unwrap();
+    for target in [(10,15),(625,460),(15,465),(630,10)] {
+        let d=motion(&mut win,target.0,target.1);
+        cursor=(cursor.0+d.0,cursor.1+d.1);
+        assert_eq!(cursor,target);
+        assert_eq!(win.capture(&[1]),1);
+        let s=win.0.as_ref().unwrap();
+        // Discard the synthetic event to model a coalesced warp.
+        unsafe {
+            (s.api.XSync)(s.d,0);
+            while (s.api.XCheckTypedWindowEvent)(s.d,s.w,6,&mut Event::default())!=0 {}
+        }
+        for _ in 0..12 {
+            assert_eq!(motion(&mut win,375,200),(55,-40));
+            let s=win.0.as_ref().unwrap();
+            unsafe { (s.api.XSync)(s.d,0); }
+            while win.poll(mode,&mut e)==8 {}
+        }
+        assert_eq!(win.capture(&[0]),1);
+    }
+    println!("PASS menu corners and repeated relative motion after a missing warp event");
+}
+RS
+sed '1s|//!|//|' "${1:-../media.rs}" >"$tmp/input.rs"
+MEDIA_DIR="$tmp" rustc -Cpanic=abort --edition=2024 -Awarnings "$tmp/check.rs" --extern libquartz=../../quartz/target/proof/host/liblibquartz.rlib -l X11 -l dylib:+verbatim=libXtst.so.6 -l dylib:+verbatim=libXfixes.so.3 -o "$tmp/check"
+test -s "$tmp/display"
+DISPLAY=:$(cat "$tmp/display") env -u QUARTZ_APP_CURSOR "$tmp/check"
+DISPLAY=:$(cat "$tmp/display") QUARTZ_APP_CURSOR=1 "$tmp/check"

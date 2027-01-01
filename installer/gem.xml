@@ -1,0 +1,8 @@
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-quartz-gem">
+    <comment>Quartz application</comment>
+    <generic-icon name="application-x-executable"/>
+    <glob pattern="*.gem"/>
+    <magic priority="95"><match type="string" value="QCHERT\001\000" offset="0"/></magic>
+  </mime-type>
+</mime-info>

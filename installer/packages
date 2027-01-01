@@ -1,0 +1,114 @@
+#!/bin/bash
+# Build all binary packages from the same installed tree. No root or maintainer downloads.
+set -euo pipefail
+cd "$(dirname "$0")"
+out=$(realpath -m ../../quartz/target/preview7)
+mkdir -p "$out"
+work=$(mktemp -d "$out/build.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+root=$work/root
+lib=$root/usr/lib/quartz
+mkdir -p "$root/usr/bin" "$root/usr/lib"
+cp ../../quartz/target/proof/quartz-install "$out/"
+"$out/quartz-install" stage "$lib"
+for binary in "$out/quartz-install" "$lib"/{gem,gpu,runner}; do
+    max=$(readelf -V "$binary" | grep -Eo "GLIBC_[0-9.]+" | sort -Vu | tail -1)
+    [[ $(printf "%s\n" "$max" GLIBC_2.36 | sort -V | tail -1) == GLIBC_2.36 ]] || { echo "$binary needs $max. Build with QUARTZ_LIBC pointing to Debian 12 linker libraries." >&2; exit 1; }
+done
+"$lib/gem" stage-desktop "$root/usr/share"
+ln -s ../lib/quartz/gem "$root/usr/bin/quartz-gem"
+for scope in user system; do
+    units=$root/usr/lib/systemd/$scope
+    target=default.target
+    args=sync
+    folder=%h/Applications
+    if [[ $scope == system ]];then
+        target=multi-user.target
+        args="sync --system"
+        folder=/opt/quartz/Applications
+    fi
+    mkdir -p "$units/$target.wants"
+    for ext in path service; do
+        name=quartz-apps.$ext
+        sed -e "s|^ExecStart=.*|ExecStart=/usr/bin/quartz-gem $args|" -e "s|^PathChanged=.*|PathChanged=$folder|" -e "s/default.target/$target/" -e "s/personal/$scope/" "$name" >"$units/$name"
+        ln -s "../$name" "$units/$target.wants/$name"
+    done
+done
+rm "$lib"/quartz-apps.{path,service}
+cat >"$work/start" <<'START'
+#!/bin/sh
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl start quartz-apps.path quartz-apps.service
+fi
+START
+cat >"$work/stop" <<'STOP'
+#!/bin/sh
+if [ -d /run/systemd/system ]; then systemctl stop quartz-apps.path || :; fi
+/usr/bin/quartz-gem unlink --system
+STOP
+chmod 755 "$work/start" "$work/stop"
+version=0.7.1
+pkg=quartz-framework
+cat >"$work/package.spec" <<SPEC
+Name: $pkg
+Version: $version
+Release: 1
+Summary: Quartz application framework for Linux
+License: LicenseRef-Quartz
+BuildArch: x86_64
+AutoReqProv: no
+Requires: glibc >= 2.36, libgcc, bash, gnupg2, python3, curl, coreutils, util-linux, libX11, libglvnd-glx, libglvnd-egl, pulseaudio-libs, shared-mime-info, desktop-file-utils, xdg-user-dirs
+%description
+Linux preview runner, CLI and application directory watchers.
+%install
+mkdir -p %{buildroot}
+cp -a "$root/usr" %{buildroot}/
+%post
+$(tail -n+2 "$work/start")
+%preun
+if [ \$1 -eq 0 ]; then
+$(tail -n+2 "$work/stop")
+fi
+%files
+/usr/bin/quartz-gem
+/usr/share/applications/org.quartz-os.gem.desktop
+/usr/share/mime/packages/org.quartz-os.gem.xml
+/usr/share/thumbnailers/org.quartz-os.gem.thumbnailer
+/usr/lib/quartz
+/usr/lib/systemd/*/quartz-apps.*
+/usr/lib/systemd/*/*.wants/quartz-apps.*
+SPEC
+rpmbuild -bb --define "_tmppath $work" --define "_topdir $work/rpm" --define '__spec_install_post %{nil}' "$work/package.spec"
+cp "$work"/rpm/RPMS/x86_64/*.rpm "$out/$pkg.rpm"
+size=$(du -sb "$root/usr"|cut -f1)
+mkdir "$root/DEBIAN"
+cat >"$root/DEBIAN/control" <<DEB
+Package: $pkg
+Version: $version-1
+Architecture: amd64
+Maintainer: quartz <hello@quartz-os.org>
+Description: Quartz application framework for Linux
+Installed-Size: $((size/1024+1))
+Depends: libc6 (>= 2.36), libgcc-s1, bash, gpgv, python3, curl, coreutils, util-linux, libx11-6, libgl1, libegl1, libpulse0, shared-mime-info, desktop-file-utils, xdg-user-dirs
+DEB
+cp "$work/start" "$root/DEBIAN/postinst"
+sed '2i [ "$1" = remove ] || [ "$1" = deconfigure ] || exit 0' "$work/stop" >"$root/DEBIAN/prerm"
+chmod 755 "$root"/DEBIAN/{prerm,postinst}
+dpkg-deb --root-owner-group --build "$root" "$out/$pkg.deb"
+cd "$root"
+cat >.PKGINFO <<PKG
+pkgname = $pkg
+pkgbase = $pkg
+pkgver = $version-1
+pkgdesc = Quartz application framework for Linux
+url = https://quartz-os.org/
+builddate = $(date +%s)
+size = $size
+arch = x86_64
+license = LicenseRef-Quartz
+PKG
+for dep in 'glibc>=2.36' gcc-libs bash gnupg python curl coreutils util-linux libx11 libglvnd libpulse shared-mime-info desktop-file-utils xdg-user-dirs; do echo "depend = $dep" >>.PKGINFO;done
+{ echo 'post_install() {'; tail -n+2 "$work/start"; echo '}';echo 'post_upgrade() { post_install; }';echo 'pre_remove() {';tail -n+2 "$work/stop";echo '}'; } >.INSTALL
+bsdtar --uid 0 --gid 0 --uname root --gname root -czf .MTREE --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' .PKGINFO .INSTALL usr
+bsdtar --uid 0 --gid 0 --uname root --gname root --zstd -cf "$out/$pkg.pkg.tar.zst" .PKGINFO .INSTALL .MTREE usr

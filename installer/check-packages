@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../../quartz/target/preview7"
+d=$(mktemp -d "$PWD/check.XXXXXX")
+trap 'rm -rf "$d"' EXIT
+mkdir "$d"/{deb,arch,rpm}
+dpkg-deb -x quartz-framework.deb "$d/deb"
+bsdtar xf quartz-framework.pkg.tar.zst -C "$d/arch"
+rpm2cpio quartz-framework.rpm | (cd "$d/rpm"; cpio -id --quiet)
+for pkg in arch rpm; do diff -qr --no-dereference "$d/deb/usr" "$d/$pkg/usr"; done
+echo 'PASS identical payloads'
+mkdir "$d/app"
+cp ../proof/document.gem "$d/app/main"
+printf 'quartz-reader\nQuartz Reader\n' >"$d/app/desktop"
+cp "$d/deb/usr/lib/quartz/xonotic/icon.png" "$d/app/icon.png"
+../proof/runner gem pack "$d/app" "$d/sample.gem"
+# No writes to the real /usr, /opt, home or systemd.
+bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc \
+ --tmpfs /tmp --ro-bind "$d/sample.gem" /tmp/sample.gem --tmpfs /opt --tmpfs /usr/local --overlay-src /usr/lib --tmp-overlay /usr/lib --ro-bind "$d/deb/usr/lib/quartz" /usr/lib/quartz \
+ --setenv HOME /tmp/home --setenv PATH /tmp/home/.local/bin:/usr/local/bin:/usr/bin \
+ --unsetenv XDG_DATA_HOME --unsetenv XDG_CONFIG_HOME --chdir /tmp /bin/bash -eu <<'TEST'
+cli=/usr/lib/quartz/gem
+mkdir -p /opt/quartz/Applications "$HOME/Applications" "$HOME/Desktop" "$HOME/.config"
+echo 'XDG_DESKTOP_DIR="$HOME/Desktop"' >"$HOME/.config/user-dirs.dirs"
+cp /tmp/sample.gem /opt/quartz/Applications/Unrelated.gem
+"$cli" sync --system
+test "$(command -v quartz-reader)" = /usr/local/bin/quartz-reader
+"$cli" watch &
+pid=$!
+trap 'kill $pid' EXIT
+cp /opt/quartz/Applications/Unrelated.gem "$HOME/Applications/"
+sleep 3
+test "$(command -v quartz-reader)" = "$HOME/.local/bin/quartz-reader"
+"$cli" shortcut quartz-reader
+desktop-file-validate "$HOME"/Desktop/*.desktop
+mv "$HOME/Applications/Unrelated.gem" /tmp/
+sleep 3
+test "$(command -v quartz-reader)" = /usr/local/bin/quartz-reader
+test ! -L "$HOME/Desktop/org.quartz-os.quartz-reader.desktop"
+test ! -e "$HOME/.local/share/applications/org.quartz-os.quartz-reader.desktop"
+mv /tmp/Unrelated.gem "$HOME/Applications/"
+sleep 3
+test -L "$HOME/.local/bin/quartz-reader"
+"$cli" uninstall quartz-reader
+test -f /opt/quartz/Applications/Unrelated.gem
+"$cli" uninstall --system quartz-reader
+test ! -L /usr/local/bin/quartz-reader
+echo PASS move, restore, personal precedence, desktop shortcut and scoped uninstall
+TEST

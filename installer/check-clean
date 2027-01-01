@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../../quartz"
+dir=$(mktemp -d "$PWD/target/test.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+case "$1" in
+fedora) image=registry.fedoraproject.org/fedora:44; ext=rpm;;
+debian) image=docker.io/library/debian:bookworm; ext=deb;;
+arch) image=docker.io/library/archlinux:latest; ext=pkg.tar.zst;;
+*) exit 2;;
+esac
+cp compositions/document.plan target/proof/document.gem README.md target/preview7/{quartz.asc,quartz-framework."$ext",quartz-install} "$dir"
+podman run --rm -i -v "$dir:/test:ro,Z" -w /test "$image" bash -seu <<'TEST'
+. /etc/os-release
+echo "$PRETTY_NAME"
+case "$ID" in
+fedora)
+ rpm --import quartz.asc
+ rpmkeys --checksig quartz-framework.rpm
+ dnf install -y --setopt=localpkg_gpgcheck=True ./quartz-framework.rpm;;
+debian)
+ apt-get update
+ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./quartz-framework.deb;;
+arch)
+ pacman -Syu --noconfirm
+ pacman -U --noconfirm ./quartz-framework.pkg.tar.zst;;
+esac
+quartz-gem sync --system
+quartz-gem sync
+test -L "$HOME/.local/bin/gem"
+desktop-file-validate /usr/share/applications/org.quartz-os.gem.desktop
+quartz-gem unlink
+test ! -L "$HOME/.local/bin/gem"
+for f in /usr/lib/quartz/{gem,runner,gpu} ./quartz-install; do
+ ldd "$f" >/tmp/libs
+ if grep 'not found' /tmp/libs; then exit 1; fi
+done
+/usr/lib/quartz/runner document.plan document.gem README.md >/tmp/out
+test -s /tmp/out
+case "$ID" in
+fedora) dnf remove -y quartz-framework;;
+debian) apt-get purge -y quartz-framework;;
+arch) pacman -R --noconfirm quartz-framework;;
+esac
+test ! -L /usr/bin/quartz-gem
+test ! -e /usr/lib/quartz/runner
+export QUARTZ_NO_SYSTEMD=1
+./quartz-install install
+./quartz-install check
+./quartz-install uninstall
+echo "PASS $PRETTY_NAME"
+TEST

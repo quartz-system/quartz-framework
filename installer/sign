@@ -1,0 +1,19 @@
+#!/bin/bash
+# Sign only final artifacts. Supply the full release fingerprint.
+set -euo pipefail
+cd "$(dirname "$0")/../../quartz/target/preview7"
+key=${1:?expected OpenPGP fingerprint}
+[[ $key =~ ^[A-F0-9]{40}$ ]]
+cp ../../../quartz-framework/installer/Xonotic.inventory.gpg .
+files=(Xonotic.inventory.gpg quartz-install quartz-framework.{deb,pkg.tar.zst,rpm} preview-source.tar.gz)
+gpg --armor --export "$key" >quartz.asc
+test -s quartz.asc
+rpmsign --define '_gpg_sign_cmd_extra_args --batch --yes' --define "_openpgp_sign_id $key" --addsign quartz-framework.rpm
+sha256sum "${files[@]}" >SHA256SUMS
+check=$(mktemp -d)
+trap 'rm -rf "$check"' EXIT
+gpg --homedir "$check" --batch --import quartz.asc
+for file in "${files[@]}" SHA256SUMS; do
+    gpg --batch --yes --local-user "$key" --detach-sign "$file"
+    gpg --homedir "$check" --verify "$file.sig" "$file"
+done

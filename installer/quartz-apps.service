@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh personal quartz launchers
+
+[Service]
+Type=oneshot
+ExecStart="%h/.local/lib/quartz/gem" sync
+
+[Install]
+WantedBy=default.target

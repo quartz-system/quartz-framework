@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch the personal quartz Applications directory
+
+[Path]
+PathChanged=%h/Applications
+
+[Install]
+WantedBy=default.target

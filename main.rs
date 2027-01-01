@@ -33,6 +33,10 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (bundle, volume, destination, parts) = match args.as_slice() {
         [cmd, ..] if cmd == "--worker" => worker::start(),
+        [cmd, path] if cmd == "--desktop" => {
+            let app = gem::portable::Volume::open(path)?;
+            return execute(vec![b"display console\n".to_vec(), app.main()?], None, None);
+        }
         [cmd, rest @ ..] if cmd == "profile" => return profile::command(rest),
         [cmd, op, parts @ ..] if cmd == "gem" && op == "run" => (true, None, None, parts),
         [cmd, rest @ ..] if cmd == "gem" => return gem::command(rest),

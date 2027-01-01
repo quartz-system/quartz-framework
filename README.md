@@ -1,6 +1,6 @@
 # Linux preview host
 
-[Linux preview downloads](https://store.quartz-os.org/linux-preview-1/) · [Contributing](CONTRIBUTING.md)
+[Linux preview downloads](https://quartz-os.org/#download) · [Contributing](CONTRIBUTING.md)
 
 On x86-64 Linux, download `quartz-install` and run these commands as your normal user.
 
@@ -9,13 +9,29 @@ chmod +x quartz-install
 ./quartz-install install
 ./quartz-install check
 export PATH="$HOME/.local/bin:$PATH"
-gem install xonotic
-gem run xonotic
+quartz-gem install xonotic
+xonotic
 ```
 
-If a command named `gem` already exists, the installer prints the alternative name `quartz-gem`. Use it for both commands. To use a direct download, keep its filename and run `gem run ./Xonotic.gem`. The CLI fetches a small verified launcher on first use. For offline use, unpack `xonotic-launcher.tar` beside the gem and run `./run-linux.sh`.
+## Linux preview 7 development build
 
-The preview catalog pins one game and its launcher by SHA-256. `QUARTZ_DEPOT` can point to an HTTPS mirror containing those exact files. The CLI saves the game in `~/Applications` and leaves existing installations alone. The framework lives in `~/.local/lib/quartz`. This snapshot has no automatic upgrades. Run only trusted local files.
+The installer includes the public release key and the signed inventory for the original Xonotic download. Install GnuPG with gpgv and coreutils for the generic build. Existing owners of that exact file can run `quartz-gem attach xonotic` offline. New installs attach automatically.
+
+```sh
+quartz-gem status xonotic
+quartz-gem sync xonotic
+quartz-gem rollback xonotic
+quartz-gem unpin xonotic
+quartz-gem detach xonotic
+```
+
+Bare `sync` still refreshes desktop entries. Only a named sync requests an upgrade. Use `--system` immediately after the operation for the shared installation. The watcher forgets the subscription when it sees the canonical file disappear. Keep profiles separate.
+
+Sync checks the signed release serial, file inventory, full download and executable imports. It compares the previous inventory, local contents and incoming release. Keep local maps under `mods/` where both releases permit additions. The manager preserves those bytes. Game support for loading those maps is separate. The embedded `assets/base.tree` counts as one file.
+
+Conflicts stop the update. Repeat with `--keep PATH`, `--take PATH` or `--save PATH` for each conflict. Save writes a numbered local copy in the working directory and takes upstream. Verify and initial attachment require clean releases. Rollback checks both copies and pins the restored version. Keep a backup before editing. File and receipt publication are separate renames. Reserve room for the download, merged file and previous version.
+
+Set `QUARTZ_DEPOT` to an absolute directory or HTTPS mirror for a personal installation. The mirror supplies `Xonotic.gem` and `Xonotic.inventory.gpg`. The preview uses a single release key and increasing serials per attachment. It does not guarantee that a mirror serves the latest version. Run `installer/check-inventory` for isolated upgrade tests.
 
 Build from the sibling quartz checkout with `cargo run --offline -- demo`. The public quartz sources and the independent depth checkout must be available locally.
 
@@ -202,3 +218,92 @@ with one leaf name. It must enforce its own allowlist and write approved
 bytes to stdout. The runner caches the first four distinct results, including
 failures, for the session. Each call can block for 30 seconds and return up
 to 64 MiB. Leave the variable unset to disable imports.
+
+## Linux preview 6
+
+Use the [installer guide](https://quartz-os.org/guide.html#linux) for Fedora, Debian, Arch or the generic per-user installer. The CLI is named `quartz-gem`. The user watcher links `gem` if that name is available.
+
+- Run `quartz-gem install xonotic`, then `xonotic`. Use `quartz-gem shortcut xonotic` for a desktop link. Run a separate copy with `quartz-gem run ./Xonotic.gem`.
+- A system package also supports `sudo /usr/bin/quartz-gem install --system xonotic`. Personal copies take priority. Game settings belong to the player.
+- The systemd path units watch `~/Applications` and, for shared installations, `/opt/quartz/Applications`. Each application declares its command inside the gem. Move it out to unregister it. Move it back to restore the command and menu. The optional desktop link can be requested again. Only register applications you trust. Desktop metadata does not authenticate a publisher.
+- Run `quartz-gem sync` to refresh manually or `quartz-gem watch` in a session without systemd. A package installation may require a new login to activate the user path unit.
+- `quartz-gem uninstall xonotic` deletes the personal game file. `sudo /usr/bin/quartz-gem uninstall --system xonotic` deletes the shared one. Uninstalling the framework preserves games and profiles. Run `quartz-gem unlink` before removing a system package to clear your own launchers.
+
+After building the runner dependencies, use `installer/build`, then `installer/packages` with rpmbuild, dpkg-deb, bsdtar and zstd installed. Test with `installer/test` and `installer/check-packages`.
+
+### Linux release checks
+
+Build on Debian 12 or supply its libc at link time on a newer x86-64 machine.
+The library stays on the builder. The package script checks versioned glibc
+symbols in the installer, CLI, runner and graphics helper against 2.36.
+
+```sh
+mkdir -p ../quartz/target/preview7/lib
+id=$(podman create docker.io/library/debian:bookworm)
+podman cp "$id:/usr/lib/x86_64-linux-gnu/libc.so.6" ../quartz/target/preview7/lib/libc.so
+podman rm "$id"
+QUARTZ_LIBC=$(realpath ../quartz/target/preview7/lib) installer/build
+installer/test
+installer/packages
+installer/check-packages
+```
+
+Place the matching preview-source.tar.gz in the release directory, then use
+`installer/sign FINGERPRINT` with a dedicated GnuPG home and rpmsign.
+Run `installer/check-clean fedora`, `installer/check-clean debian` and
+`installer/check-clean arch` in turn. Each uses a disposable Podman image,
+installs the package and dependencies, runs the document gem, removes the
+package and tests a per-user install. Desktop sessions require separate tests.
+
+### Desktop gems
+
+To make a console gem, create a directory with a compiled Quartz image named
+`main` and a UTF-8 file named `desktop`. Put the command on the first line
+and the display name on the second. For example,
+
+```text
+quartz-reader
+Quartz Reader
+```
+
+An ID starts with a lowercase ASCII letter and uses lowercase letters, digits
+and hyphens. Limit it to 64 bytes. The title can use up to 128 bytes. Add an
+optional `icon.png` at the root (up to 512 KiB and 1024 pixels per side).
+Keep the Chert index within 16 KiB. The desktop reader checks the executable
+and reads these entries without unpacking the asset tree.
+
+From the workspace root, build the sample used in the desktop checks.
+
+```sh
+mkdir -p demo
+cp quartz/target/proof/document.gem demo/main
+printf 'quartz-reader\nQuartz Reader\n' > demo/desktop
+cp website/store/apps/xonotic/icon.png demo/icon.png
+quartz/target/proof/runner gem pack demo Renamed.gem
+quartz-gem info Renamed.gem
+quartz-gem thumbnail Renamed.gem extracted.png
+```
+
+The output path for a thumbnail must be new. Double-click a trusted gem to
+open it or move it to ~/Applications for a menu entry and command. A generic
+launch supplies console output only. The test reader has no document grant.
+Applications needing other resources still need a suitable launch composition.
+The existing Xonotic release uses a legacy adapter and bundled artwork.
+File recognition alone never grants the game profile to another application.
+
+The system packages install one MIME type and handler at package installation.
+The user watcher manages installed commands, menu entries and shortcuts.
+If upgrading from preview 4 or 5 run `quartz-gem sync` once to remove old
+per-user overrides, or log in again. The generic installer needs shared-mime-info,
+desktop-file-utils and xdg-user-dirs. On systems without a user systemd
+session start `quartz-gem watch` at login.
+
+Full MIME lookup distinguishes Chert and Ruby tar files by content. Filename-only
+views can be ambiguous. Shell and menu icons are separate from file previews.
+GNOME can sandbox the system thumbnailer but cannot run one in a private home.
+Dolphin file previews depend on the KDE preview backend and size settings.
+
+With the system package installed, run `installer/check-desktop kde /path/to/Renamed.gem`
+or `installer/check-desktop gnome /path/to/Renamed.gem` from this repository.
+The checks use KDE 6 service tools or GIO and the GnomeDesktop 3.0 introspection
+bindings in a fresh home.
